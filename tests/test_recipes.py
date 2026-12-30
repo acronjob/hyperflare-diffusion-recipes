@@ -42,6 +42,14 @@ from hyperflare_diffusion_recipes.components.flow_matching import (
 from hyperflare_diffusion_recipes.components.preparation import prepare_diffusion_model
 from hyperflare_diffusion_recipes.parameters import PROMPT_ENCODER_JINJA, PROMPT_ENCODER_RAW_TEXT
 from hyperflare_diffusion_recipes.recipes import aliases, resolve
+from hyperflare_diffusion_recipes.recipes.magi2_nvfp4.recipe import (
+    ALL_MAGI2_FPS,
+    ALL_MAGI2_RESOLUTIONS,
+    ALL_MAGI2_SECONDS,
+    Magi2NVFP4Parameters,
+    magi2_bucket_key,
+    magi2_video_geometry,
+)
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.bootstrap import declare_minimax_h3_image_weights
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.model import (
     MiniMaxH3ImageDecoder,
@@ -70,13 +78,15 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "from hyperflare_diffusion_recipes.recipes import aliases, recipes, resolve\n"
         "assert 'cosmos3-super' in aliases()\n"
         "assert 'cosmos3-super-t2i-4step' in aliases()\n"
+        "assert 'magi2-nvfp4' in aliases()\n"
         "assert 'minimax-h3-image' in aliases()\n"
         "assert 'qwen-image-2.1-turbo' in aliases()\n"
         "assert 'qwen-image-edit-2509' in aliases()\n"
         "assert 'z-image-turbo' in aliases()\n"
-        "assert len(recipes()) == 6\n"
+        "assert len(recipes()) == 7\n"
         "assert resolve('cosmos3-super').checkpoint.repository == 'nvidia/Cosmos3-Super'\n"
         "assert resolve('cosmos3-super-t2i-4step').checkpoint.repository == 'nvidia/Cosmos3-Super-Text2Image-4Step'\n"
+        "assert resolve('magi2-nvfp4').checkpoint.repository == 'mesmertech/MAGI-2-NVFP4'\n"
         "assert resolve('minimax-h3-image').checkpoint.repository == 'MiniMaxAI/MiniMax-H3-Image'\n"
         "assert resolve('qwen-image-2.1-turbo').checkpoint.repository == 'Qwen/Qwen-Image-2.1-Turbo'\n"
         "assert resolve('qwen-image-edit-2509').checkpoint.repository == 'Qwen/Qwen-Image-Edit-2509'\n"
@@ -93,12 +103,62 @@ def test_recipe_catalog_resolution_and_parameters():
     assert aliases() == (
         "cosmos3-super",
         "cosmos3-super-t2i-4step",
+        "magi2-nvfp4",
         "minimax-h3-image",
         "qwen-image-2.1-turbo",
         "qwen-image-2.1",
         "qwen-image-edit-2509",
         "z-image-turbo",
     )
+
+    magi2 = resolve("magi2-nvfp4")
+    assert magi2.recipe.name == "magi2_nvfp4"
+    assert magi2.recipe.served_model_name == "MAGI-2-NVFP4"
+    assert magi2.checkpoint.repository == "mesmertech/MAGI-2-NVFP4"
+    assert magi2.recipe.tensor_parallel == (4,)
+    assert isinstance(magi2.recipe.parameters, Magi2NVFP4Parameters)
+    assert magi2.recipe.parameters.steps == 16
+    assert magi2.recipe.parameters.seconds == "5"
+    assert magi2.recipe.parameters.parsed_seconds() == (5,)
+    assert Magi2NVFP4Parameters(seconds=ALL_MAGI2_SECONDS).parsed_seconds() == (3, 5, 10, 15)
+    assert magi2.recipe.parameters.fps == "25"
+    assert magi2.recipe.parameters.parsed_fps() == (25.0,)
+    assert Magi2NVFP4Parameters(fps=ALL_MAGI2_FPS).parsed_fps() == (12.5, 25.0)
+    assert magi2.recipe.parameters.prompt_encoder == PROMPT_ENCODER_JINJA
+    geom = magi2_video_geometry(896, 512, 5, 25)
+    assert geom["video_latents"] == 32
+    assert geom["saved_frames"] == 126
+    assert geom["output_frames"] == 126
+    assert geom["frame_repeat"] == 1
+    assert geom["rate_hz"] == 25
+    assert geom["audio_latents"] == 218
+    assert geom["patch_tokens"] == 57562
+    geom_half = magi2_video_geometry(1280, 720, 5, 12.5)
+    assert geom_half["video_latents"] == 17
+    assert geom_half["decoded_frames"] == 65
+    assert geom_half["saved_frames"] == 65
+    assert geom_half["output_frames"] == 130
+    assert geom_half["frame_repeat"] == 2
+    assert geom_half["rate_hz"] == 12_500
+    assert geom_half["audio_latents"] == 224
+    # Verify all 16 `(tier, seconds, fps)` denoise buckets across 12 resolutions x 4 durations x 2 fps have distinct token capacities.
+    all_params = Magi2NVFP4Parameters(
+        resolutions=magi2.recipe.parameters.resolutions.__class__(
+            catalog=ALL_MAGI2_RESOLUTIONS, spatial_multiple=16, min_side=480, max_side=1472
+        ),
+        seconds=ALL_MAGI2_SECONDS,
+        fps=ALL_MAGI2_FPS,
+    )
+    bucket_tokens_map: dict[tuple[str, int, float], int] = {}
+    for fps_v in all_params.parsed_fps():
+        for sec_v in all_params.parsed_seconds():
+            for res_v in all_params.resolutions.parsed():
+                g = magi2_video_geometry(res_v.width, res_v.height, sec_v, fps_v)
+                bk = magi2_bucket_key(res_v.width, res_v.height, sec_v, fps_v)
+                tok = g["video_tokens"] + g["audio_latents"]
+                bucket_tokens_map[bk] = max(bucket_tokens_map.get(bk, 0), tok)
+    assert len(bucket_tokens_map) == 16
+    assert len(set(bucket_tokens_map.values())) == 16
 
     minimax = resolve("minimax-h3-image")
     assert minimax.recipe.name == "minimax_h3_image"
@@ -143,7 +203,11 @@ def test_recipe_catalog_resolution_and_parameters():
     [
         (
             ["export", "--help"],
-            ("cosmos3-super-t2i-4step", "minimax-h3-image", "qwen-image-2.1-turbo", "qwen-image-edit-2509", "z-image-turbo"),
+            ("cosmos3-super-t2i-4step", "magi2-nvfp4", "minimax-h3-image", "qwen-image-2.1-turbo", "qwen-image-edit-2509", "z-image-turbo"),
+        ),
+        (
+            ["export", "magi2-nvfp4", "--help"],
+            ("mesmertech/MAGI-2-NVFP4", "--resolutions", "--seconds", "--fps", "--steps", "--max-text-tokens"),
         ),
         (
             ["export", "minimax-h3-image", "--help"],
