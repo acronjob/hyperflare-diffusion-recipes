@@ -10,6 +10,7 @@ into raw CUDA graphs replayed natively by Helios.
 
 from __future__ import annotations
 
+import math
 import os
 
 if "TRITON_LIBCUDA_PATH" not in os.environ and os.path.exists("/run/opengl-driver/lib/libcuda.so.1"):
@@ -1396,6 +1397,7 @@ def _sage_fp8_prequant_sinks_kernel(
     V_ACT_PTR,
     REF_ACT_PTR,
     TEXT_LEN_PTR,
+    STEP_TAU_PTR,
     S_TOTAL,
     V_MAX,
     REF_END,
@@ -1413,8 +1415,12 @@ def _sage_fp8_prequant_sinks_kernel(
     D: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    HAS_SPARK: tl.constexpr = False,
 ):
     """Fused SM120 SageFP8 FlashAttention on pre-quantized FP8 Q/K with in-register `q · k_mean` sink shift."""
+    if HAS_SPARK:
+        if tl.load(STEP_TAU_PTR) > 0.0:
+            return
     pid_m = tl.program_id(0)
     h = tl.program_id(1)
     kv_h = h // PER_KV
@@ -1548,6 +1554,1019 @@ def _sage_fp8_prequant_sinks_kernel(
     tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
 
 
+# ---------------------------------------------------------------------------
+# SM120 FP8 Spark-Attn-Adaptive (Key Grouping + Anchor Summary + Adaptive Tau)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _spark_sample_qk_kernel(
+    Q8,
+    K8,
+    QScale,
+    KScale,
+    KMean,
+    QSamp,
+    KSamp,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    NUM_Q_BLKS,
+    NUM_K_BLKS,
+    stride_q8_h,
+    stride_q8_s,
+    stride_k8_g,
+    stride_k8_s,
+    PER_KV: tl.constexpr,
+    D: tl.constexpr,
+    N_QSAMP: tl.constexpr,
+    N_KSAMP: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    """Golden-ratio strided sample of active Q (pooled across GQA heads) and K (with KMean restored)."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    pid = tl.program_id(0)
+    g = tl.program_id(1)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    if v_act <= 0:
+        return
+
+    rd = tl.arange(0, D)
+    km = tl.load(KMean + g.to(tl.int64) * D + rd).to(tl.float32)
+
+    rs = pid * BLOCK_S + tl.arange(0, BLOCK_S)
+    q_mask = rs < N_QSAMP
+    if pid * BLOCK_S < N_QSAMP:
+        step_q = tl.maximum(1, v_act // N_QSAMP)
+        cnt_q = tl.maximum(1, v_act // step_q)
+        idx_q = rs % cnt_q
+        h_off = idx_q.to(tl.uint32) * 2654435769
+        off_q = ((h_off.to(tl.uint64) * step_q.to(tl.uint64)) >> 32).to(tl.int32)
+        row_q = tl.minimum(idx_q * step_q + off_q, v_act - 1)
+        qh = g * PER_KV + (rs % PER_KV)
+        q_ptrs = Q8 + qh[:, None].to(tl.int64) * stride_q8_h + row_q[:, None].to(tl.int64) * stride_q8_s + rd[None, :]
+        q_val = tl.load(q_ptrs, mask=q_mask[:, None], other=0.0).to(tl.float32)
+        qs = tl.load(QScale + qh.to(tl.int64) * NUM_Q_BLKS + (row_q >> 7), mask=q_mask, other=0.0)
+        tl.store(
+            QSamp + (g.to(tl.int64) * N_QSAMP + rs[:, None].to(tl.int64)) * D + rd[None, :],
+            q_val * qs[:, None],
+            mask=q_mask[:, None],
+        )
+
+    if pid * BLOCK_S < N_KSAMP:
+        k_mask = rs < N_KSAMP
+        step_k = tl.maximum(1, v_act // N_KSAMP)
+        cnt_k = tl.maximum(1, v_act // step_k)
+        idx_k = rs % cnt_k
+        h_off_k = idx_k.to(tl.uint32) * 2654435769
+        off_k = ((h_off_k.to(tl.uint64) * step_k.to(tl.uint64)) >> 32).to(tl.int32)
+        row_k = tl.minimum(idx_k * step_k + off_k, v_act - 1)
+        k_ptrs = K8 + g.to(tl.int64) * stride_k8_g + row_k[:, None].to(tl.int64) * stride_k8_s + rd[None, :]
+        k_val = tl.load(k_ptrs, mask=k_mask[:, None], other=0.0).to(tl.float32)
+        ks = tl.load(KScale + g.to(tl.int64) * NUM_K_BLKS + (row_k >> 7), mask=k_mask, other=0.0)
+        tl.store(
+            KSamp + (g.to(tl.int64) * N_KSAMP + rs[:, None].to(tl.int64)) * D + rd[None, :],
+            k_val * ks[:, None] + km[None, :],
+            mask=k_mask[:, None],
+        )
+
+
+@triton.jit
+def _spark_moments_kernel(
+    QSamp,
+    KSamp,
+    MMat,
+    SMat,
+    STEP_TAU_PTR,
+    D: tl.constexpr,
+    N_QSAMP: tl.constexpr,
+    N_KSAMP: tl.constexpr,
+    BT: tl.constexpr,
+):
+    """Compute `M = Cov(QSamp) + 1e-6 I` and `S = E[KSamp^T KSamp] + 1e-6 I` (`[G, D, D]` FP32) in 32x32 tiles."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    pid_r = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    g = tl.program_id(2)
+    rr = pid_r * BT + tl.arange(0, BT)
+    rc = pid_c * BT + tl.arange(0, BT)
+
+    q_base = QSamp + g.to(tl.int64) * N_QSAMP * D
+    q_sum_r = tl.zeros((BT,), dtype=tl.float32)
+    q_sum_c = tl.zeros((BT,), dtype=tl.float32)
+    m_acc = tl.zeros((BT, BT), dtype=tl.float32)
+    for s0 in range(0, N_QSAMP, 64):
+        rs = s0 + tl.arange(0, 64)
+        qr = tl.load(q_base + rs[:, None].to(tl.int64) * D + rr[None, :])
+        qc = tl.load(q_base + rs[:, None].to(tl.int64) * D + rc[None, :])
+        q_sum_r += tl.sum(qr, axis=0)
+        q_sum_c += tl.sum(qc, axis=0)
+        m_acc = tl.dot(tl.trans(qr), qc, m_acc, input_precision="tf32")
+    eye = (rr[:, None] == rc[None, :]).to(tl.float32)
+    m_val = m_acc / N_QSAMP - (q_sum_r / N_QSAMP)[:, None] * (q_sum_c / N_QSAMP)[None, :] + 1e-6 * eye
+    tl.store(MMat + (g.to(tl.int64) * D + rr[:, None].to(tl.int64)) * D + rc[None, :], m_val)
+
+    k_base = KSamp + g.to(tl.int64) * N_KSAMP * D
+    s_acc = tl.zeros((BT, BT), dtype=tl.float32)
+    for s0 in range(0, N_KSAMP, 64):
+        rs = s0 + tl.arange(0, 64)
+        kr = tl.load(k_base + rs[:, None].to(tl.int64) * D + rr[None, :])
+        kc = tl.load(k_base + rs[:, None].to(tl.int64) * D + rc[None, :])
+        s_acc = tl.dot(tl.trans(kr), kc, s_acc, input_precision="tf32")
+    s_val = s_acc / N_KSAMP + 1e-6 * eye
+    tl.store(SMat + (g.to(tl.int64) * D + rr[:, None].to(tl.int64)) * D + rc[None, :], s_val)
+
+
+@triton.jit
+def _spark_basis_16_kernel(
+    MMat,
+    SMat,
+    WOut,
+    STEP_TAU_PTR,
+    D: tl.constexpr,
+    R: tl.constexpr,
+):
+    """Compute Spark-Attn 16-dim `M S` subspace basis `W [G, D, 16]` FP32 (2 steps of subspace iteration)."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    g = tl.program_id(0)
+    rd = tl.arange(0, D)
+    rr = tl.arange(0, R)
+    m_base = MMat + g.to(tl.int64) * D * D
+    s_base = SMat + g.to(tl.int64) * D * D
+
+    diag_m = tl.load(m_base + rd.to(tl.int64) * (D + 1))
+    diag_s = tl.load(s_base + rd.to(tl.int64) * (D + 1))
+    score = diag_m * diag_s
+    gt = (score[None, :] > score[:, None]) | ((score[None, :] == score[:, None]) & (rd[None, :] < rd[:, None]))
+    ranks = tl.sum(gt.to(tl.int32), axis=1)
+    z = (ranks[:, None] == rr[None, :]).to(tl.float32)
+
+    top_idx = tl.sum(tl.where(ranks[:, None] == rr[None, :], rd[:, None], 0), axis=0)
+    w = tl.load(m_base + rd[:, None].to(tl.int64) * D + top_idx[None, :].to(tl.int64))
+
+    for it in tl.static_range(3):
+        for j in tl.static_range(R):
+            col_mask = (rr == j).to(tl.float32)[None, :]
+            zj = tl.sum(z * col_mask, axis=1)
+            wj = tl.sum(w * col_mask, axis=1)
+            norm2 = tl.sum(zj * wj, axis=0)
+            inv = tl.where(norm2 > 1e-12, tl.rsqrt(tl.maximum(norm2, 1e-12)), 0.0)
+            zj = zj * inv
+            wj = wj * inv
+            z = tl.where(rr[None, :] == j, zj[:, None], z)
+            w = tl.where(rr[None, :] == j, wj[:, None], w)
+            if j + 1 < R:
+                proj = tl.sum(wj[:, None] * z, axis=0) * (rr > j).to(tl.float32)
+                z = z - zj[:, None] * proj[None, :]
+                w = w - wj[:, None] * proj[None, :]
+        if it < 2:
+            tl.store(WOut + (g.to(tl.int64) * D + rd[:, None].to(tl.int64)) * R + rr[None, :], w)
+            tl.debug_barrier()
+            z_new = tl.zeros((D, R), dtype=tl.float32)
+            for k0 in tl.static_range(0, D, 32):
+                rk = k0 + tl.arange(0, 32)
+                s_blk = tl.load(s_base + rd[:, None].to(tl.int64) * D + rk[None, :])
+                w_blk = tl.load(WOut + (g.to(tl.int64) * D + rk[:, None].to(tl.int64)) * R + rr[None, :])
+                z_new = tl.dot(s_blk, w_blk, z_new, input_precision="tf32")
+            z = z_new
+            tl.store(WOut + (g.to(tl.int64) * D + rd[:, None].to(tl.int64)) * R + rr[None, :], z)
+            tl.debug_barrier()
+            w_new = tl.zeros((D, R), dtype=tl.float32)
+            for k0 in tl.static_range(0, D, 32):
+                rk = k0 + tl.arange(0, 32)
+                m_blk = tl.load(m_base + rd[:, None].to(tl.int64) * D + rk[None, :])
+                z_blk = tl.load(WOut + (g.to(tl.int64) * D + rk[:, None].to(tl.int64)) * R + rr[None, :])
+                w_new = tl.dot(m_blk, z_blk, w_new, input_precision="tf32")
+            w = w_new
+
+    tl.store(WOut + (g.to(tl.int64) * D + rd[:, None].to(tl.int64)) * R + rr[None, :], w)
+
+
+@triton.jit
+def _spark_project_keys_kernel(
+    K8,
+    KScale,
+    KMean,
+    W,
+    Feat,
+    Ord,
+    SortKey,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    S_TOTAL,
+    NUM_K_BLKS,
+    stride_k8_g,
+    stride_k8_s,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Project active keys `[0 : v_act)` onto unit 16-dim `Feat`, init `Ord=id`, and fill tail `SortKey`."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    nb = tl.program_id(0)
+    g = tl.program_id(1)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    rn = nb * BN + tl.arange(0, BN)
+    in_s = rn < S_TOTAL
+    tl.store(Ord + g.to(tl.int64) * S_TOTAL + rn, rn.to(tl.int32), mask=in_s)
+    tail_m = in_s & (rn >= v_act)
+    if nb * BN + BN > v_act:
+        tl.store(SortKey + g.to(tl.int64) * S_TOTAL + rn, (0x40000000 + rn).to(tl.int32), mask=tail_m)
+    if nb * BN >= v_act:
+        return
+
+    rd = tl.arange(0, D)
+    rr = tl.arange(0, R)
+    active = rn < v_act
+    k_ptrs = K8 + g.to(tl.int64) * stride_k8_g + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :]
+    k = tl.load(k_ptrs, mask=active[:, None], other=0.0).to(tl.float32)
+    ks = tl.load(KScale + g.to(tl.int64) * NUM_K_BLKS + nb)
+    km = tl.load(KMean + g.to(tl.int64) * D + rd).to(tl.float32)
+    k = k * ks + km[None, :]
+
+    w = tl.load(W + (g.to(tl.int64) * D + rd[:, None].to(tl.int64)) * R + rr[None, :])
+    f = tl.dot(k, w, input_precision="tf32")
+    inv_norm = tl.rsqrt(tl.sum(f * f, axis=1) + 1e-12)
+    f_unit = (f * inv_norm[:, None]).to(tl.float16)
+    tl.store(Feat + (g.to(tl.int64) * S_TOTAL + rn[:, None].to(tl.int64)) * R + rr[None, :], f_unit, mask=active[:, None])
+
+
+@triton.jit
+def _spark_morton_pca_score_kernel(
+    Feat,
+    Ord,
+    SortKey,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    S_TOTAL,
+    LEVEL,
+    R: tl.constexpr,
+    BN: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """4-level hierarchical local Morton-PCA bucket scoring (replaces 4 binary tree levels per sort!).
+
+    Each CTA owns one `(bucket b, kv_head g)` at depth `LEVEL` (`0`, `4`, or `8`), computes the local
+    top 4 orthogonal principal directions via deflated 16x16 covariance, and packs an interleaved
+    16-bit Morton Z-order key `(b << 16) | morton4x4(q0, q1, q2, q3)` so 3 passes span up to 12 tree levels!
+    """
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    b = tl.program_id(0)
+    g = tl.program_id(1)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    n_blks = (v_act + BN - 1) // BN
+    blk_s = (b * n_blks) >> LEVEL
+    blk_e = ((b + 1) * n_blks) >> LEVEL
+    start_tok = tl.minimum(blk_s * BN, v_act)
+    end_tok = tl.minimum(blk_e * BN, v_act)
+    count = end_tok - start_tok
+    if count <= 0:
+        return
+
+    ord_base = Ord + g.to(tl.int64) * S_TOTAL
+    key_base = SortKey + g.to(tl.int64) * S_TOTAL
+
+    if blk_e - blk_s <= 1:
+        rt = tl.arange(0, BN)
+        pos = start_tok + rt
+        mask = pos < end_tok
+        k_val = (b << 16) + rt
+        tl.store(key_base + pos, k_val.to(tl.int32), mask=mask)
+        return
+
+    feat_base = Feat + g.to(tl.int64) * S_TOTAL * R
+    rr = tl.arange(0, R)
+
+    step = tl.maximum(1, count // 2048)
+    n_samp = (count + step - 1) // step
+    f_sum = tl.zeros((R,), dtype=tl.float32)
+    f_xx = tl.zeros((R, R), dtype=tl.float32)
+    for i0 in range(0, n_samp, 64):
+        ri = i0 + tl.arange(0, 64)
+        m = ri < n_samp
+        pos = start_tok + ri * step
+        row_id = tl.load(ord_base + pos, mask=m, other=0)
+        fv = tl.load(feat_base + row_id[:, None].to(tl.int64) * R + rr[None, :], mask=m[:, None], other=0.0).to(tl.float32)
+        f_sum += tl.sum(fv, axis=0)
+        f_xx = tl.dot(tl.trans(fv), fv, f_xx, input_precision="tf32")
+    inv_n = 1.0 / n_samp.to(tl.float32)
+    f_mean = f_sum * inv_n
+    cov = f_xx * inv_n - f_mean[:, None] * f_mean[None, :]
+    eye_r = (rr[:, None] == rr[None, :]).to(tl.float32)
+
+    # Extract top 4 orthogonal principal directions (v0..v3) via repeated squaring + rank-1 deflation.
+    v0 = tl.zeros((R,), dtype=tl.float32)
+    v1 = tl.zeros((R,), dtype=tl.float32)
+    v2 = tl.zeros((R,), dtype=tl.float32)
+    v3 = tl.zeros((R,), dtype=tl.float32)
+    mu0 = 0.0
+    mu1 = 0.0
+    mu2 = 0.0
+    mu3 = 0.0
+    sc0 = 1.0
+    sc1 = 1.0
+    sc2 = 1.0
+    sc3 = 1.0
+    c_cur = cov
+    for k in tl.static_range(4):
+        p = c_cur
+        for _ in tl.static_range(5):
+            tr = tl.sum(p * eye_r)
+            p = p / tl.maximum(tr, 1e-20)
+            p = tl.dot(p, p, input_precision="tf32")
+        diag_p = tl.sum(p * eye_r, axis=1)
+        best_col = tl.argmax(diag_p, axis=0)
+        vk = tl.sum(tl.where(rr[None, :] == best_col, p, 0.0), axis=1)
+        vk = vk * tl.rsqrt(tl.sum(vk * vk, axis=0) + 1e-20)
+        cv = tl.sum(c_cur * vk[None, :], axis=1)
+        var_k = tl.sum(vk * cv, axis=0)
+        mu_k = tl.sum(f_mean * vk, axis=0)
+        inv_sp = 15.0 / (4.0 * tl.sqrt(tl.maximum(var_k, 1e-10)))
+        if k == 0:
+            v0, mu0, sc0 = vk, mu_k, inv_sp
+        elif k == 1:
+            v1, mu1, sc1 = vk, mu_k, inv_sp
+        elif k == 2:
+            v2, mu2, sc2 = vk, mu_k, inv_sp
+        else:
+            v3, mu3, sc3 = vk, mu_k, inv_sp
+        if k < 3:
+            c_cur = c_cur + var_k * vk[:, None] * vk[None, :] - vk[:, None] * cv[None, :] - cv[:, None] * vk[None, :]
+
+    # Score every token along (v0, v1, v2, v3) and interleave into a 16-bit Morton Z-order key.
+    b_prefix = (b << 16).to(tl.int32)
+    for t0 in range(0, count, BLOCK_T):
+        rt = t0 + tl.arange(0, BLOCK_T)
+        m = rt < count
+        pos = start_tok + rt
+        row_id = tl.load(ord_base + pos, mask=m, other=0)
+        fv = tl.load(feat_base + row_id[:, None].to(tl.int64) * R + rr[None, :], mask=m[:, None], other=0.0).to(tl.float32)
+        q0 = tl.clamp((tl.sum(fv * v0[None, :], axis=1) - mu0) * sc0 + 7.5, 0.0, 15.0).to(tl.int32)
+        q1 = tl.clamp((tl.sum(fv * v1[None, :], axis=1) - mu1) * sc1 + 7.5, 0.0, 15.0).to(tl.int32)
+        q2 = tl.clamp((tl.sum(fv * v2[None, :], axis=1) - mu2) * sc2 + 7.5, 0.0, 15.0).to(tl.int32)
+        q3 = tl.clamp((tl.sum(fv * v3[None, :], axis=1) - mu3) * sc3 + 7.5, 0.0, 15.0).to(tl.int32)
+        # Interleave 4 bits of (q0, q1, q2, q3): bit b of q0..q3 -> positions 4b+3..4b.
+        morton = (
+            (((q0 >> 3) & 1) << 15) | (((q1 >> 3) & 1) << 14) | (((q2 >> 3) & 1) << 13) | (((q3 >> 3) & 1) << 12)
+            | (((q0 >> 2) & 1) << 11) | (((q1 >> 2) & 1) << 10) | (((q2 >> 2) & 1) << 9) | (((q3 >> 2) & 1) << 8)
+            | (((q0 >> 1) & 1) << 7) | (((q1 >> 1) & 1) << 6) | (((q2 >> 1) & 1) << 5) | (((q3 >> 1) & 1) << 4)
+            | ((q0 & 1) << 3) | ((q1 & 1) << 2) | ((q2 & 1) << 1) | (q3 & 1)
+        )
+        tl.store(key_base + pos, b_prefix | morton, mask=m)
+
+
+@triton.jit
+def _spark_gather_ord_kernel(
+    OrdSrc,
+    Perm,
+    OrdDst,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    S_TOTAL,
+    BLOCK_T: tl.constexpr,
+):
+    """Apply argsort permutation `OrdDst[g, i] = OrdSrc[g, Perm[g, i]]` for active rows, identity for tail."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    t0 = tl.program_id(0) * BLOCK_T
+    g = tl.program_id(1)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    rt = t0 + tl.arange(0, BLOCK_T)
+    in_s = rt < S_TOTAL
+    base = g.to(tl.int64) * S_TOTAL
+    if t0 >= v_act:
+        tl.store(OrdDst + base + rt, rt.to(tl.int32), mask=in_s)
+        return
+    m = rt < v_act
+    idx = tl.load(Perm + base + rt, mask=m, other=0)
+    val = tl.load(OrdSrc + base + idx, mask=m, other=0)
+    out_val = tl.where(m, val, rt.to(tl.int32))
+    tl.store(OrdDst + base + rt, out_val, mask=in_s)
+
+
+@triton.jit
+def _spark_reorder_kv_centroids_kernel(
+    K8,
+    KScale,
+    VHead,
+    VScale,
+    Ord,
+    K8Ord,
+    KScaleOrd,
+    V8_T,
+    KCen,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    S_TOTAL,
+    NUM_K_BLKS,
+    stride_k8_g,
+    stride_k8_s,
+    stride_vs,
+    stride_vg,
+    D: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Fused V quantize (raster for dense or non-video tail) + Spark grouped K/V reorder & KCen."""
+    nb = tl.program_id(0)
+    g = tl.program_id(1)
+    rbn = tl.arange(0, BN)
+    rd = tl.arange(0, D)
+    pos = nb * BN + rbn
+    in_s = pos < S_TOTAL
+    vsc = tl.load(VScale + g.to(tl.int64) * D + rd)
+    out_base = V8_T + ((g.to(tl.int64) * NUM_K_BLKS + nb) * D) * BN
+
+    is_sparse = tl.load(STEP_TAU_PTR) > 0.0
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    n_vid_blks = (v_act + BN - 1) // BN
+    if (not is_sparse) or (nb >= n_vid_blks):
+        v_ptrs = VHead + g.to(tl.int64) * stride_vg + pos[:, None].to(tl.int64) * stride_vs + rd[None, :]
+        v = tl.load(v_ptrs, mask=in_s[:, None], other=0.0).to(tl.float32)
+        vq = tl.clamp(v / vsc[None, :], -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(out_base + rd[:, None].to(tl.int64) * BN + rbn[None, :], tl.trans(vq))
+        return
+
+    active = pos < v_act
+    n_live = tl.minimum(BN, v_act - nb * BN)
+    row_id = tl.load(Ord + g.to(tl.int64) * S_TOTAL + pos, mask=active, other=0)
+
+    k_ptrs = K8 + g.to(tl.int64) * stride_k8_g + row_id[:, None].to(tl.int64) * stride_k8_s + rd[None, :]
+    k_raw = tl.load(k_ptrs, mask=active[:, None], other=0.0).to(tl.float32)
+    ks_row = tl.load(KScale + g.to(tl.int64) * NUM_K_BLKS + (row_id >> 7), mask=active, other=0.0)
+    k_f = tl.where(active[:, None], k_raw * ks_row[:, None], 0.0)
+
+    amax = tl.max(tl.abs(k_f))
+    sc = tl.maximum(amax / 448.0, 1e-12)
+    k_q = tl.clamp(k_f / sc, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(
+        K8Ord + (g.to(tl.int64) * S_TOTAL + pos[:, None].to(tl.int64)) * D + rd[None, :],
+        k_q,
+        mask=in_s[:, None],
+    )
+    tl.store(KScaleOrd + g.to(tl.int64) * NUM_K_BLKS + nb, sc)
+
+    k_cen = tl.sum(k_f, axis=0) / tl.maximum(n_live.to(tl.float32), 1.0)
+    tl.store(KCen + (g.to(tl.int64) * NUM_K_BLKS + nb) * D + rd, k_cen)
+
+    v_ptrs = VHead + g.to(tl.int64) * stride_vg + row_id[:, None].to(tl.int64) * stride_vs + rd[None, :]
+    v_f = tl.load(v_ptrs, mask=active[:, None], other=0.0).to(tl.float32)
+    vq = tl.clamp(v_f / vsc[None, :], -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(out_base + rd[:, None].to(tl.int64) * BN + rbn[None, :], tl.trans(vq))
+
+
+@triton.jit
+def _spark_q_centroids_kernel(
+    Q8,
+    QScale,
+    Ord,
+    QCen,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    S_TOTAL,
+    NUM_Q_BLKS,
+    stride_q8_h,
+    stride_q8_s,
+    PER_KV: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+):
+    """Compute per-grouped-block Q centroids `QCen [H, NUM_Q_BLKS, D]` FP32 by reading Q8 through Ord."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    qb = tl.program_id(0)
+    h = tl.program_id(1)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    n_vid_blks = (v_act + BM - 1) // BM
+    if qb >= n_vid_blks:
+        return
+    kv_h = h // PER_KV
+    rm = tl.arange(0, BM)
+    rd = tl.arange(0, D)
+    pos = qb * BM + rm
+    active = pos < v_act
+    n_live = tl.minimum(BM, v_act - qb * BM)
+    row_id = tl.load(Ord + kv_h.to(tl.int64) * S_TOTAL + pos, mask=active, other=0)
+    q_raw = tl.load(
+        Q8 + h.to(tl.int64) * stride_q8_h + row_id[:, None].to(tl.int64) * stride_q8_s + rd[None, :],
+        mask=active[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    qs = tl.load(QScale + h.to(tl.int64) * NUM_Q_BLKS + (row_id >> 7), mask=active, other=0.0)
+    q_cen = tl.sum(tl.where(active[:, None], q_raw * qs[:, None], 0.0), axis=0) / tl.maximum(n_live.to(tl.float32), 1.0)
+    tl.store(QCen + (h.to(tl.int64) * NUM_Q_BLKS + qb) * D + rd, q_cen)
+
+
+@triton.jit
+def _spark_stats_kernel(
+    QCen,
+    KCen,
+    Anchor,
+    KCMean,
+    KCVar,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    NUM_Q_BLKS,
+    NUM_K_BLKS,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    D: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Compute per-Q-head anchor `Anchor[H, D]` and per-KV-head `KCMean[G, D], KCVar[G, D]`."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    pid = tl.program_id(0)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    n_vid_blks = (v_act + BN - 1) // BN
+    if n_vid_blks <= 0:
+        return
+    rd = tl.arange(0, D)
+
+    if pid < H:
+        h = pid
+        acc = tl.zeros((D,), dtype=tl.float32)
+        base = QCen + h.to(tl.int64) * NUM_Q_BLKS * D
+        for nb in range(0, n_vid_blks):
+            w = tl.minimum(BN, v_act - nb * BN).to(tl.float32)
+            acc += tl.load(base + nb.to(tl.int64) * D + rd) * w
+        tl.store(Anchor + h.to(tl.int64) * D + rd, acc / tl.maximum(v_act.to(tl.float32), 1.0))
+    else:
+        g = pid - H
+        if g >= G:
+            return
+        sm = tl.zeros((D,), dtype=tl.float32)
+        ss = tl.zeros((D,), dtype=tl.float32)
+        base = KCen + g.to(tl.int64) * NUM_K_BLKS * D
+        for nb in range(0, n_vid_blks):
+            x = tl.load(base + nb.to(tl.int64) * D + rd)
+            sm += x
+            ss += x * x
+        inv = 1.0 / tl.maximum(n_vid_blks.to(tl.float32), 1.0)
+        mean = sm * inv
+        var = tl.maximum(ss * inv - mean * mean, 0.0)
+        tl.store(KCMean + g.to(tl.int64) * D + rd, mean)
+        tl.store(KCVar + g.to(tl.int64) * D + rd, var)
+
+
+@triton.jit
+def _spark_build_summary_kernel(
+    K8Ord,
+    KScaleOrd,
+    V8_T,
+    Anchor,
+    SumK8,
+    SumKScale,
+    SumBias,
+    SumV8_T,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    S_TOTAL,
+    NUM_K_BLKS,
+    NUM_SUM_TILES,
+    SUM_PAD,
+    SM_SCALE: tl.constexpr,
+    PER_KV: tl.constexpr,
+    D: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Per-Q-head anchor-weighted summary key, value, and exact log2 mass bias for each key block `nb`."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    nb = tl.program_id(0)
+    h = tl.program_id(1)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    n_vid_blks = (v_act + BN - 1) // BN
+    rd = tl.arange(0, D)
+    rbn = tl.arange(0, BN)
+
+    sum_tile = nb // BN
+    sum_slot = nb % BN
+    sk_row_ptr = SumK8 + (h.to(tl.int64) * SUM_PAD + nb) * D + rd
+    sv_col_ptr = SumV8_T + ((h.to(tl.int64) * NUM_SUM_TILES + sum_tile) * D) * BN + rd.to(tl.int64) * BN + sum_slot
+
+    if nb >= n_vid_blks:
+        tl.store(sk_row_ptr, tl.zeros((D,), dtype=tl.float8e4nv))
+        tl.store(sv_col_ptr, tl.zeros((D,), dtype=tl.float8e4nv))
+        tl.store(SumKScale + h.to(tl.int64) * SUM_PAD + nb, 0.0)
+        tl.store(SumBias + h.to(tl.int64) * SUM_PAD + nb, -1.0e20)
+        return
+
+    kv_h = h // PER_KV
+    pos = nb * BN + rbn
+    active = pos < v_act
+    log2s = SM_SCALE * 1.4426950408889634
+
+    a = tl.load(Anchor + h.to(tl.int64) * D + rd)
+    k_blk = tl.load(K8Ord + (kv_h.to(tl.int64) * S_TOTAL + pos[:, None].to(tl.int64)) * D + rd[None, :]).to(tl.float32)
+    ks = tl.load(KScaleOrd + kv_h.to(tl.int64) * NUM_K_BLKS + nb)
+
+    scores = tl.sum(k_blk * a[None, :], axis=1) * (ks * log2s)
+    scores = tl.where(active, scores, float("-inf"))
+    m = tl.max(scores, axis=0)
+    w = tl.where(active, tl.math.exp2(scores - m), 0.0)
+    den = tl.maximum(tl.sum(w, axis=0), 1e-30)
+    w_norm = w / den
+
+    sk = tl.sum(k_blk * w_norm[:, None], axis=0) * ks
+    sc = tl.maximum(tl.max(tl.abs(sk), axis=0) / 448.0, 1e-12)
+    sk8 = tl.clamp(sk / sc, -448.0, 448.0).to(tl.float8e4nv)
+    adot = tl.sum(a * sk, axis=0) * log2s
+    sbias = m + tl.math.log2(den) - adot
+
+    v_t = tl.load(
+        V8_T + ((kv_h.to(tl.int64) * NUM_K_BLKS + nb) * D) * BN + rd[:, None].to(tl.int64) * BN + rbn[None, :]
+    ).to(tl.float32)
+    sv = tl.sum(v_t * w_norm[None, :], axis=1)
+    sv8 = tl.clamp(sv, -448.0, 448.0).to(tl.float8e4nv)
+
+    tl.store(sk_row_ptr, sk8)
+    tl.store(sv_col_ptr, sv8)
+    tl.store(SumKScale + h.to(tl.int64) * SUM_PAD + nb, sc)
+    tl.store(SumBias + h.to(tl.int64) * SUM_PAD + nb, sbias)
+
+
+@triton.jit
+def _spark_route_kernel(
+    QCen,
+    KCen,
+    KCMean,
+    KCVar,
+    BlkIdx,
+    BlkCnt,
+    UnroutedBits,
+    V_ACT_PTR,
+    STEP_TAU_PTR,
+    NUM_Q_BLKS,
+    NUM_K_BLKS,
+    BITS_WORDS,
+    SM_SCALE: tl.constexpr,
+    PER_KV: tl.constexpr,
+    D: tl.constexpr,
+    BN: tl.constexpr,
+    BQ: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Sol-Attn adaptive `tau` routing emitting compact `BlkIdx [H, NQ, NK]` uint16 + `UnroutedBits` uint32."""
+    step_tau = tl.load(STEP_TAU_PTR)
+    if step_tau <= 0.0:
+        return
+    pid_q = tl.program_id(0)
+    h = tl.program_id(1)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    n_vid_blks = (v_act + BN - 1) // BN
+    q0 = pid_q * BQ
+    if q0 >= n_vid_blks:
+        return
+
+    kv_h = h // PER_KV
+    rq = q0 + tl.arange(0, BQ)
+    q_mask = rq < n_vid_blks
+    rd = tl.arange(0, D)
+    rk = tl.arange(0, BK)
+    log2s = SM_SCALE * 1.4426950408889634
+
+    qc = tl.load(
+        QCen + (h.to(tl.int64) * NUM_Q_BLKS + rq[:, None].to(tl.int64)) * D + rd[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
+    )
+    kcm = tl.load(KCMean + kv_h.to(tl.int64) * D + rd)
+    kcv = tl.load(KCVar + kv_h.to(tl.int64) * D + rd)
+
+    q_var = tl.sum(qc * qc * kcv[None, :], axis=1)
+    thr = step_tau * tl.sqrt(q_var * (log2s * log2s) + 1e-6)
+
+    cnt = tl.zeros((BQ,), dtype=tl.int32)
+    blk_row_base = BlkIdx + (h.to(tl.int64) * NUM_Q_BLKS + rq[:, None].to(tl.int64)) * NUM_K_BLKS
+    bits_row_base = UnroutedBits + (h.to(tl.int64) * NUM_Q_BLKS + rq.to(tl.int64)) * BITS_WORDS
+    k_cen_base = KCen + kv_h.to(tl.int64) * NUM_K_BLKS * D
+
+    bit_lo_mask = (rk < 32)[None, :]
+    bit_hi_mask = (rk >= 32)[None, :]
+    bit_shift = (1 << (rk & 31)).to(tl.uint32)[None, :]
+
+    for k0 in range(0, n_vid_blks, BK):
+        kb = k0 + rk
+        k_valid = kb < n_vid_blks
+        kc = tl.load(k_cen_base + kb[:, None].to(tl.int64) * D + rd[None, :], mask=k_valid[:, None], other=0.0)
+        kc = kc - kcm[None, :]
+        scores = tl.dot(qc, tl.trans(kc), input_precision="tf32") * log2s
+
+        is_exact = k_valid[None, :] & ((scores >= thr[:, None]) | (kb[None, :] == rq[:, None]))
+        pos = cnt[:, None] + tl.cumsum(is_exact.to(tl.int32), axis=1) - 1
+        tl.store(blk_row_base + pos, kb[None, :].to(tl.uint16), mask=q_mask[:, None] & is_exact)
+        cnt += tl.sum(is_exact.to(tl.int32), axis=1)
+
+        is_unr = k_valid[None, :] & (~is_exact)
+        w0 = tl.sum(tl.where(is_unr & bit_lo_mask, bit_shift, 0), axis=1).to(tl.uint32)
+        w1 = tl.sum(tl.where(is_unr & bit_hi_mask, bit_shift, 0), axis=1).to(tl.uint32)
+        wd = k0 >> 5
+        tl.store(bits_row_base + wd, w0, mask=q_mask & (wd < BITS_WORDS))
+        if wd + 1 < BITS_WORDS:
+            tl.store(bits_row_base + wd + 1, w1, mask=q_mask)
+
+    tail_wd_start = ((n_vid_blks + BK - 1) // BK) * 2
+    tail_wd_end = ((n_vid_blks + BN - 1) // BN) * 4
+    zeros_u32 = tl.zeros((BQ,), dtype=tl.uint32)
+    for wd in range(tail_wd_start, tail_wd_end):
+        if wd < BITS_WORDS:
+            tl.store(bits_row_base + wd, zeros_u32, mask=q_mask)
+
+    tl.store(BlkCnt + h.to(tl.int64) * NUM_Q_BLKS + rq, cnt, mask=q_mask)
+
+
+@triton.jit
+def _sage_fp8_spark_sinks_kernel(
+    Q8,
+    K8,
+    K8Ord,
+    V8_T,
+    QScale,
+    KScale,
+    KScaleOrd,
+    VScale,
+    KMean,
+    Sinks,
+    Ord,
+    BlkIdx,
+    BlkCnt,
+    UnroutedBits,
+    SumK8,
+    SumKScale,
+    SumBias,
+    SumV8_T,
+    Out,
+    V_ACT_PTR,
+    REF_ACT_PTR,
+    TEXT_LEN_PTR,
+    STEP_TAU_PTR,
+    S_TOTAL,
+    V_MAX,
+    REF_END,
+    VA_LEN,
+    NUM_Q_BLKS,
+    NUM_K_BLKS,
+    NUM_SUM_TILES,
+    SUM_PAD,
+    BITS_WORDS,
+    stride_q8_h,
+    stride_q8_s,
+    stride_k8_g,
+    stride_k8_s,
+    stride_os,
+    stride_oh,
+    SM_SCALE: tl.constexpr,
+    PER_KV: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Fused SM120 FP8 Spark-Attn-Adaptive: routed exact blocks + per-row summary + exact ref/audio/text + sinks."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    pid_m = tl.program_id(0)
+    h = tl.program_id(1)
+    kv_h = h // PER_KV
+
+    rm = pid_m * BM + tl.arange(0, BM)
+    m_mask = rm < S_TOTAL
+    rd = tl.arange(0, D)
+    rbn = tl.arange(0, BN)
+    log2s = SM_SCALE * 1.4426950408889634
+
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    ref_act = tl.load(REF_ACT_PTR).to(tl.int32)
+    text_len = tl.load(TEXT_LEN_PTR).to(tl.int32)
+    ref_valid_end = V_MAX + ref_act
+    valid_end = VA_LEN + text_len
+
+    tile_start = pid_m * BM
+    tile_end = tile_start + BM
+    tile_has_active = (
+        (tile_start < v_act)
+        | ((ref_act > 0) & (tile_end > V_MAX) & (tile_start < ref_valid_end))
+        | ((tile_end > REF_END) & (tile_start < valid_end))
+    )
+    if not tile_has_active:
+        o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
+        tl.store(o_ptrs, tl.zeros((BM, D), dtype=tl.bfloat16), mask=m_mask[:, None])
+        return
+
+    is_vid_tile = tile_start < v_act
+    q_base = Q8 + h.to(tl.int64) * stride_q8_h
+    k_head_raster = K8 + kv_h.to(tl.int64) * stride_k8_g
+    ks_head_raster = KScale + kv_h.to(tl.int64) * NUM_K_BLKS
+    k_head_ord = K8Ord + kv_h.to(tl.int64) * S_TOTAL * D
+    ks_head_ord = KScaleOrd + kv_h.to(tl.int64) * NUM_K_BLKS
+    v_head = V8_T + kv_h.to(tl.int64) * NUM_K_BLKS * D * BN
+
+    n_full = v_act // BN
+    n_vid_blks = (v_act + BN - 1) // BN
+
+    m_i = tl.full((BM,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BM,), dtype=tl.float32)
+    acc = tl.zeros((BM, D), dtype=tl.float32)
+
+    if is_vid_tile:
+        q_active = m_mask & (rm < v_act)
+        r_ord_raw = tl.load(Ord + kv_h.to(tl.int64) * S_TOTAL + rm, mask=q_active, other=0)
+        r_ord = tl.where(q_active, r_ord_raw, rm)
+        q = tl.load(q_base + r_ord[:, None].to(tl.int64) * stride_q8_s + rd[None, :], mask=q_active[:, None], other=0.0)
+        qs_row = tl.load(QScale + h.to(tl.int64) * NUM_Q_BLKS + (r_ord >> 7), mask=q_active, other=0.0) * log2s
+
+        n_routed = tl.load(BlkCnt + h.to(tl.int64) * NUM_Q_BLKS + pid_m)
+        my_idx = BlkIdx + (h.to(tl.int64) * NUM_Q_BLKS + pid_m) * NUM_K_BLKS
+        for i in range(0, n_routed):
+            nb = tl.load(my_idx + i).to(tl.int32)
+            k_blk = tl.load(k_head_ord + (nb * BN + rbn[:, None]).to(tl.int64) * D + rd[None, :])
+            s_k = qs_row * tl.load(ks_head_ord + nb)
+            qk_raw = tl.dot(q, tl.trans(k_blk))
+            if nb < n_full:
+                qk = qk_raw * s_k[:, None]
+            else:
+                ok = (nb * BN + rbn) < v_act
+                qk = tl.where(ok[None, :], qk_raw * s_k[:, None], float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+            acc = acc * alpha[:, None]
+            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+            m_i = m_ij
+
+        n_sum_tiles = (n_vid_blks + BN - 1) // BN
+        my_bits = UnroutedBits + (h.to(tl.int64) * NUM_Q_BLKS + pid_m) * BITS_WORDS
+        sk_head = SumK8 + h.to(tl.int64) * SUM_PAD * D
+        sks_head = SumKScale + h.to(tl.int64) * SUM_PAD
+        sb_head = SumBias + h.to(tl.int64) * SUM_PAD
+        sv_head = SumV8_T + h.to(tl.int64) * NUM_SUM_TILES * D * BN
+        word_lane = rbn >> 5
+        bit_lane = (1 << (rbn & 31)).to(tl.uint32)
+        for st in range(0, n_sum_tiles):
+            wd0 = st * 4
+            w0 = tl.load(my_bits + wd0, mask=wd0 < BITS_WORDS, other=0).to(tl.uint32)
+            w1 = tl.load(my_bits + wd0 + 1, mask=(wd0 + 1) < BITS_WORDS, other=0).to(tl.uint32)
+            w2 = tl.load(my_bits + wd0 + 2, mask=(wd0 + 2) < BITS_WORDS, other=0).to(tl.uint32)
+            w3 = tl.load(my_bits + wd0 + 3, mask=(wd0 + 3) < BITS_WORDS, other=0).to(tl.uint32)
+            if (w0 | w1 | w2 | w3) != 0:
+                word_v = tl.where(
+                    word_lane == 0,
+                    w0,
+                    tl.where(word_lane == 1, w1, tl.where(word_lane == 2, w2, w3)),
+                )
+                is_unr = (word_v & bit_lane) != 0
+                sb_idx = st * BN + rbn
+                sk_blk = tl.load(sk_head + sb_idx[:, None].to(tl.int64) * D + rd[None, :])
+                sk_sc = tl.load(sks_head + sb_idx)
+                sbias = tl.load(sb_head + sb_idx)
+                qk = tl.dot(q, tl.trans(sk_blk)) * (qs_row[:, None] * sk_sc[None, :]) + sbias[None, :]
+                qk = tl.where(is_unr[None, :], qk, float("-inf"))
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                alpha = tl.math.exp2(m_i - m_ij)
+                p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+                acc = acc * alpha[:, None]
+                sv_t = tl.load(sv_head + st.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+                acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(sv_t), acc)
+                l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+                m_i = m_ij
+
+        if ref_act > 0:
+            ref_start_blk = V_MAX // BN
+            ref_end_blk = (ref_valid_end + BN - 1) // BN
+            for nb in range(ref_start_blk, ref_end_blk):
+                rn = nb * BN + rbn
+                ok = (rn >= V_MAX) & (rn < ref_valid_end)
+                k_blk = tl.load(k_head_raster + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
+                s_k = qs_row * tl.load(ks_head_raster + nb)
+                qk = tl.dot(q, tl.trans(k_blk)) * s_k[:, None]
+                qk = tl.where(ok[None, :], qk, float("-inf"))
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                alpha = tl.math.exp2(m_i - m_ij)
+                p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+                acc = acc * alpha[:, None]
+                v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+                acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+                l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+                m_i = m_ij
+
+        at_start_blk = REF_END // BN
+        at_end_blk = (valid_end + BN - 1) // BN
+        for nb in range(at_start_blk, at_end_blk):
+            rn = nb * BN + rbn
+            ok = (rn >= REF_END) & (rn < valid_end)
+            k_blk = tl.load(k_head_raster + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
+            s_k = qs_row * tl.load(ks_head_raster + nb)
+            qk = tl.dot(q, tl.trans(k_blk)) * s_k[:, None]
+            qk = tl.where(ok[None, :], qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+            acc = acc * alpha[:, None]
+            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+            m_i = m_ij
+
+        vs = tl.load(VScale + kv_h.to(tl.int64) * D + rd)
+        km = tl.load(KMean + kv_h.to(tl.int64) * D + rd).to(tl.float32)
+        q_shift_log2 = tl.sum(q.to(tl.float32) * km[None, :], axis=1) * qs_row
+        sv = tl.load(Sinks + h).to(tl.float32) * 1.4426950408889634 - q_shift_log2
+        m_f = tl.maximum(m_i, sv)
+        alpha_f = tl.math.exp2(m_i - m_f)
+        w_sink256 = tl.math.exp2(sv - m_f + 8.0)
+        out = (acc * (alpha_f[:, None] * vs[None, :])) / (l_i * alpha_f + w_sink256)[:, None]
+        out = tl.where(q_active[:, None], out, 0.0)
+        o_ptrs = Out + r_ord[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
+        tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
+    else:
+        q = tl.load(q_base + rm[:, None].to(tl.int64) * stride_q8_s + rd[None, :], mask=m_mask[:, None], other=0.0)
+        qs_scaled = tl.load(QScale + h.to(tl.int64) * NUM_Q_BLKS + pid_m) * log2s
+
+        for nb in range(0, n_full):
+            k_blk = tl.load(k_head_ord + (nb * BN + rbn[:, None]).to(tl.int64) * D + rd[None, :])
+            s_k = qs_scaled * tl.load(ks_head_ord + nb)
+            qk_raw = tl.dot(q, tl.trans(k_blk))
+            m_ij = tl.maximum(m_i, tl.max(qk_raw, axis=1) * s_k)
+            alpha = tl.math.exp2(m_i - m_ij)
+            p256 = tl.math.exp2(tl.fma(qk_raw, s_k, (8.0 - m_ij)[:, None]))
+            acc = acc * alpha[:, None]
+            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+            m_i = m_ij
+
+        if n_full * BN < v_act:
+            rn = n_full * BN + rbn
+            ok = rn < v_act
+            k_blk = tl.load(k_head_ord + rn[:, None].to(tl.int64) * D + rd[None, :])
+            s_k = qs_scaled * tl.load(ks_head_ord + n_full)
+            qk = tl.dot(q, tl.trans(k_blk)) * s_k
+            qk = tl.where(ok[None, :], qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+            acc = acc * alpha[:, None]
+            v_t = tl.load(v_head + n_full.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+            m_i = m_ij
+
+        if ref_act > 0:
+            ref_start_blk = V_MAX // BN
+            ref_end_blk = (ref_valid_end + BN - 1) // BN
+            for nb in range(ref_start_blk, ref_end_blk):
+                rn = nb * BN + rbn
+                ok = (rn >= V_MAX) & (rn < ref_valid_end)
+                k_blk = tl.load(k_head_raster + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
+                s_k = qs_scaled * tl.load(ks_head_raster + nb)
+                qk = tl.dot(q, tl.trans(k_blk)) * s_k
+                qk = tl.where(ok[None, :], qk, float("-inf"))
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                alpha = tl.math.exp2(m_i - m_ij)
+                p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+                acc = acc * alpha[:, None]
+                v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+                acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+                l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+                m_i = m_ij
+
+        at_start_blk = REF_END // BN
+        at_end_blk = (valid_end + BN - 1) // BN
+        for nb in range(at_start_blk, at_end_blk):
+            rn = nb * BN + rbn
+            ok = (rn >= REF_END) & (rn < valid_end)
+            k_blk = tl.load(k_head_raster + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
+            s_k = qs_scaled * tl.load(ks_head_raster + nb)
+            qk = tl.dot(q, tl.trans(k_blk)) * s_k
+            qk = tl.where(ok[None, :], qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+            acc = acc * alpha[:, None]
+            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+            m_i = m_ij
+
+        vs = tl.load(VScale + kv_h.to(tl.int64) * D + rd)
+        km = tl.load(KMean + kv_h.to(tl.int64) * D + rd).to(tl.float32)
+        q_shift_log2 = tl.sum(q.to(tl.float32) * km[None, :], axis=1) * qs_scaled
+        sv = tl.load(Sinks + h).to(tl.float32) * 1.4426950408889634 - q_shift_log2
+        m_f = tl.maximum(m_i, sv)
+        alpha_f = tl.math.exp2(m_i - m_f)
+        w_sink256 = tl.math.exp2(sv - m_f + 8.0)
+        out = (acc * (alpha_f[:, None] * vs[None, :])) / (l_i * alpha_f + w_sink256)[:, None]
+        q_ok = m_mask & (((rm >= V_MAX) & (rm < ref_valid_end)) | ((rm >= REF_END) & (rm < valid_end)))
+        out = tl.where(q_ok[:, None], out, 0.0)
+        o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
+        tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
+
+
 def attention_with_sinks_prequant_qk(
     q8: torch.Tensor,
     k8: torch.Tensor,
@@ -1567,11 +2586,15 @@ def attention_with_sinks_prequant_qk(
     ref_active: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     v8_work_buf: torch.Tensor | None = None,
+    spark_step_tau: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """SM120 SageFP8 GQA FlashAttention consuming pre-quantized head-first FP8 `q8 [H, S, D]` and `k8 [G, S, D]`.
 
-    `v_head` is head-first `[G, S, D]` BF16 (may be strided along S, e.g. sliced from packed KV).
-    Writes head-first `[H, S, D]` BF16 directly into `out` with zero HBM `QShift` or `k[:prefix].float()` copies.
+    When `spark_step_tau` (`[1]` FP32 device scalar) is provided, enables runtime-switchable
+    CUDA-graph-safe Spark-Attn-Adaptive (zero extra graphs, zero extra VRAM inside `v8_work_buf`):
+    - `spark_step_tau <= 0.0`: executes the bit-identical dense SageFP8 kernel with Spark kernels early-returning.
+    - `spark_step_tau > 0.0`: executes Spark key grouping + anchor-weighted summary + Sol-Attn adaptive routing
+      on video/ref region `[0 : v_active)` while keeping short refs, audio, and text 100% exact dense.
     """
     heads, rows, dim = q8.shape
     groups = k8.shape[0]
@@ -1601,46 +2624,420 @@ def attention_with_sinks_prequant_qk(
     else:
         ref_act_t = torch.zeros((1,), dtype=torch.int64, device=device)
 
-    v8_bytes = groups * num_k_blks * dim * bn
-    if v8_work_buf is not None and v8_work_buf.numel() * v8_work_buf.element_size() >= v8_bytes:
-        v8_t = v8_work_buf.view(torch.uint8)[:v8_bytes].view(torch.float8_e4m3fn).view(groups, num_k_blks, dim, bn)
-    else:
-        v8_t = torch.empty((groups, num_k_blks, dim, bn), dtype=torch.float8_e4m3fn, device=device)
-
     active_limit = min(rows, va_len + max_text_len)
     v_scale = compute_v_per_channel_scale(v_head, active_limit, head_first=True)
+    q_scale_c = q_scale.contiguous()
+    k_scale_c = k_scale.contiguous()
+    k_mean_c = k_mean.contiguous()
+
+    if spark_step_tau is None:
+        v8_bytes = groups * num_k_blks * dim * bn
+        if v8_work_buf is not None and v8_work_buf.numel() * v8_work_buf.element_size() >= v8_bytes:
+            v8_t = v8_work_buf.view(torch.uint8)[:v8_bytes].view(torch.float8_e4m3fn).view(groups, num_k_blks, dim, bn)
+        else:
+            v8_t = torch.empty((groups, num_k_blks, dim, bn), dtype=torch.float8_e4m3fn, device=device)
+
+        with torch.cuda.device(device):
+            _quant_v_per_channel_fp8_t_kernel[(num_k_blks, groups)](
+                v_head,
+                v8_t,
+                v_scale,
+                rows,
+                v_head.stride(1),
+                v_head.stride(0),
+                D=dim,
+                BN=bn,
+                num_warps=4,
+            )
+            _sage_fp8_prequant_sinks_kernel[(num_q_blks, heads)](
+                q8,
+                k8,
+                v8_t,
+                q_scale_c,
+                k_scale_c,
+                v_scale,
+                k_mean_c,
+                sv,
+                dst,
+                v_act_t,
+                ref_act_t,
+                text_len_i64,
+                sv,
+                rows,
+                v_max_int,
+                ref_end_int,
+                int(va_len),
+                num_q_blks,
+                num_k_blks,
+                q8.stride(0),
+                q8.stride(1),
+                k8.stride(0),
+                k8.stride(1),
+                dst.stride(1),
+                dst.stride(0),
+                SM_SCALE=scale,
+                PER_KV=per_kv,
+                D=dim,
+                BM=bm,
+                BN=bn,
+                HAS_SPARK=False,
+                num_warps=8,
+                num_stages=3,
+            )
+        return dst
+
+    # Runtime-switchable Spark-Attn-Adaptive + exact-dense dual path carved inside `v8_work_buf`.
+    tau_t = spark_step_tau.reshape(1).to(torch.float32)
+    num_sum_tiles = triton.cdiv(num_k_blks, bn)
+    sum_pad = num_sum_tiles * bn
+    bits_words = triton.cdiv(num_k_blks, 32)
+    max_vid_blks = max(1, triton.cdiv(v_max_int, bn))
+    tree_levels = max(0, int(math.ceil(math.log2(max_vid_blks))))
+    n_qsamp, n_ksamp = 4096, 1024
+
+    specs = [
+        ((groups, num_k_blks, dim, bn), torch.float8_e4m3fn),
+        ((groups, rows, dim), torch.float8_e4m3fn),
+        ((groups, rows), torch.int32),
+        ((groups, num_k_blks), torch.float32),
+        ((heads, sum_pad, dim), torch.float8_e4m3fn),
+        ((heads, num_sum_tiles, dim, bn), torch.float8_e4m3fn),
+        ((heads, sum_pad), torch.float32),
+        ((heads, sum_pad), torch.float32),
+        ((heads, num_q_blks), torch.int32),
+        ((heads, num_q_blks, bits_words), torch.uint32),
+        ((heads, num_q_blks, num_k_blks), torch.uint16),
+        ((groups, n_qsamp, dim), torch.float32),
+        ((groups, n_ksamp, dim), torch.float32),
+        ((groups, dim, dim), torch.float32),
+        ((groups, dim, dim), torch.float32),
+        ((groups, dim, 16), torch.float32),
+        ((groups, rows, 16), torch.float16),
+        ((groups, rows), torch.int32),
+        ((groups, rows), torch.int32),
+        ((heads, num_q_blks, dim), torch.float32),
+        ((groups, num_k_blks, dim), torch.float32),
+        ((heads, dim), torch.float32),
+        ((groups, dim), torch.float32),
+        ((groups, dim), torch.float32),
+    ]
+    elem_sizes = {
+        torch.float8_e4m3fn: 1,
+        torch.float16: 2,
+        torch.uint16: 2,
+        torch.int32: 4,
+        torch.uint32: 4,
+        torch.float32: 4,
+    }
+    total_bytes = 0
+    offsets: list[tuple[int, int, tuple[int, ...], torch.dtype]] = []
+    for shape, dt in specs:
+        n_el = 1
+        for d_i in shape:
+            n_el *= d_i
+        start = ((total_bytes + 255) // 256) * 256
+        end = start + n_el * elem_sizes[dt]
+        offsets.append((start, end, shape, dt))
+        total_bytes = end
+
+    if v8_work_buf is not None and v8_work_buf.numel() * v8_work_buf.element_size() >= total_bytes:
+        raw = v8_work_buf.view(torch.uint8)
+    else:
+        raw = torch.empty((total_bytes,), dtype=torch.uint8, device=device)
+
+    views = [raw[s:e].view(dt).view(*sh) for s, e, sh, dt in offsets]
+    (
+        v8_t,
+        k8_ord,
+        ord_a,
+        k_scale_ord,
+        sum_k8,
+        sum_v8_t,
+        sum_kscale,
+        sum_bias,
+        blk_cnt,
+        unrouted_bits,
+        blk_idx,
+        q_samp,
+        k_samp,
+        m_mat,
+        s_mat,
+        w_basis,
+        feat,
+        ord_b,
+        sort_key,
+        q_cen,
+        k_cen,
+        anchor,
+        kc_mean,
+        kc_var,
+    ) = views
 
     with torch.cuda.device(device):
-        _quant_v_per_channel_fp8_t_kernel[(num_k_blks, groups)](
-            v_head,
-            v8_t,
-            v_scale,
+        # Stage 1: Spark key-grouped ordering (early-outs in ~2 us when tau <= 0).
+        _spark_sample_qk_kernel[(triton.cdiv(n_qsamp, 64), groups)](
+            q8,
+            k8,
+            q_scale_c,
+            k_scale_c,
+            k_mean_c,
+            q_samp,
+            k_samp,
+            v_act_t,
+            tau_t,
+            num_q_blks,
+            num_k_blks,
+            q8.stride(0),
+            q8.stride(1),
+            k8.stride(0),
+            k8.stride(1),
+            PER_KV=per_kv,
+            D=dim,
+            N_QSAMP=n_qsamp,
+            N_KSAMP=n_ksamp,
+            BLOCK_S=64,
+            num_warps=4,
+        )
+        _spark_moments_kernel[(dim // 32, dim // 32, groups)](
+            q_samp,
+            k_samp,
+            m_mat,
+            s_mat,
+            tau_t,
+            D=dim,
+            N_QSAMP=n_qsamp,
+            N_KSAMP=n_ksamp,
+            BT=32,
+            num_warps=4,
+        )
+        _spark_basis_16_kernel[(groups,)](
+            m_mat,
+            s_mat,
+            w_basis,
+            tau_t,
+            D=dim,
+            R=16,
+            num_warps=4,
+        )
+        _spark_project_keys_kernel[(num_k_blks, groups)](
+            k8,
+            k_scale_c,
+            k_mean_c,
+            w_basis,
+            feat,
+            ord_a,
+            sort_key,
+            v_act_t,
+            tau_t,
             rows,
+            num_k_blks,
+            k8.stride(0),
+            k8.stride(1),
+            D=dim,
+            R=16,
+            BN=bn,
+            num_warps=4,
+        )
+        # 4-level hierarchical local Morton-PCA passes (0 -> 4 -> 8): max 3 sorts even at S = 460,800!
+        ord_cur, ord_nxt = ord_a, ord_b
+        for lvl in range(0, tree_levels, 4):
+            _spark_morton_pca_score_kernel[(1 << lvl, groups)](
+                feat,
+                ord_cur,
+                sort_key,
+                v_act_t,
+                tau_t,
+                rows,
+                lvl,
+                R=16,
+                BN=bn,
+                BLOCK_T=256,
+                num_warps=4,
+            )
+            perm = torch.argsort(sort_key, dim=1, stable=False)
+            _spark_gather_ord_kernel[(triton.cdiv(rows, 256), groups)](
+                ord_cur,
+                perm,
+                ord_nxt,
+                v_act_t,
+                tau_t,
+                rows,
+                BLOCK_T=256,
+                num_warps=4,
+            )
+            del perm
+            ord_cur, ord_nxt = ord_nxt, ord_cur
+
+        # Stage 2: Fused raster V (dense/tail) + grouped KV reorder & centroids + per-head anchor summary.
+        _spark_reorder_kv_centroids_kernel[(num_k_blks, groups)](
+            k8,
+            k_scale_c,
+            v_head,
+            v_scale,
+            ord_cur,
+            k8_ord,
+            k_scale_ord,
+            v8_t,
+            k_cen,
+            v_act_t,
+            tau_t,
+            rows,
+            num_k_blks,
+            k8.stride(0),
+            k8.stride(1),
             v_head.stride(1),
             v_head.stride(0),
             D=dim,
             BN=bn,
             num_warps=4,
         )
+        _spark_q_centroids_kernel[(num_q_blks, heads)](
+            q8,
+            q_scale_c,
+            ord_cur,
+            q_cen,
+            v_act_t,
+            tau_t,
+            rows,
+            num_q_blks,
+            q8.stride(0),
+            q8.stride(1),
+            PER_KV=per_kv,
+            D=dim,
+            BM=bm,
+            num_warps=4,
+        )
+        _spark_stats_kernel[(heads + groups,)](
+            q_cen,
+            k_cen,
+            anchor,
+            kc_mean,
+            kc_var,
+            v_act_t,
+            tau_t,
+            num_q_blks,
+            num_k_blks,
+            H=heads,
+            G=groups,
+            D=dim,
+            BN=bn,
+            num_warps=4,
+        )
+        _spark_build_summary_kernel[(sum_pad, heads)](
+            k8_ord,
+            k_scale_ord,
+            v8_t,
+            anchor,
+            sum_k8,
+            sum_kscale,
+            sum_bias,
+            sum_v8_t,
+            v_act_t,
+            tau_t,
+            rows,
+            num_k_blks,
+            num_sum_tiles,
+            sum_pad,
+            SM_SCALE=scale,
+            PER_KV=per_kv,
+            D=dim,
+            BN=bn,
+            num_warps=4,
+        )
+
+        # Stage 3: Sol-Attn adaptive tau routing.
+        _spark_route_kernel[(triton.cdiv(num_q_blks, 32), heads)](
+            q_cen,
+            k_cen,
+            kc_mean,
+            kc_var,
+            blk_idx,
+            blk_cnt,
+            unrouted_bits,
+            v_act_t,
+            tau_t,
+            num_q_blks,
+            num_k_blks,
+            bits_words,
+            SM_SCALE=scale,
+            PER_KV=per_kv,
+            D=dim,
+            BN=bn,
+            BQ=32,
+            BK=64,
+            num_warps=4,
+            num_stages=2,
+        )
+
+        # Stage 4: Exact dense (when tau <= 0) OR Spark-Attn-Adaptive (when tau > 0) — mutually exclusive!
         _sage_fp8_prequant_sinks_kernel[(num_q_blks, heads)](
             q8,
             k8,
             v8_t,
-            q_scale.contiguous(),
-            k_scale.contiguous(),
+            q_scale_c,
+            k_scale_c,
             v_scale,
-            k_mean.contiguous(),
+            k_mean_c,
             sv,
             dst,
             v_act_t,
             ref_act_t,
             text_len_i64,
+            tau_t,
             rows,
             v_max_int,
             ref_end_int,
             int(va_len),
             num_q_blks,
             num_k_blks,
+            q8.stride(0),
+            q8.stride(1),
+            k8.stride(0),
+            k8.stride(1),
+            dst.stride(1),
+            dst.stride(0),
+            SM_SCALE=scale,
+            PER_KV=per_kv,
+            D=dim,
+            BM=bm,
+            BN=bn,
+            HAS_SPARK=True,
+            num_warps=8,
+            num_stages=3,
+        )
+        _sage_fp8_spark_sinks_kernel[(num_q_blks, heads)](
+            q8,
+            k8,
+            k8_ord,
+            v8_t,
+            q_scale_c,
+            k_scale_c,
+            k_scale_ord,
+            v_scale,
+            k_mean_c,
+            sv,
+            ord_cur,
+            blk_idx,
+            blk_cnt,
+            unrouted_bits,
+            sum_k8,
+            sum_kscale,
+            sum_bias,
+            sum_v8_t,
+            dst,
+            v_act_t,
+            ref_act_t,
+            text_len_i64,
+            tau_t,
+            rows,
+            v_max_int,
+            ref_end_int,
+            int(va_len),
+            num_q_blks,
+            num_k_blks,
+            num_sum_tiles,
+            sum_pad,
+            bits_words,
             q8.stride(0),
             q8.stride(1),
             k8.stride(0),

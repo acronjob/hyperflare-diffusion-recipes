@@ -632,6 +632,7 @@ class Magi2AttentionTP4(nn.Module):
         ref_active: Optional[torch.Tensor] = None,
         mhc_target: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         work_bufs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        spark_step_tau: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         x = x_box.pop()
         rows = x.shape[0]
@@ -692,7 +693,7 @@ class Magi2AttentionTP4(nn.Module):
             )
             v[dst_s:dst_e].copy_(vc.reshape(c, self.num_heads_kv, self.head_dim))
 
-        qkv_chunk = 16384
+        qkv_chunk = 8192
         if self.linear_qkv.num_modality == 1:
             w8_qkv, sw_qkv = unpack_nvfp4_to_fp8_rowwise(
                 self.linear_qkv.weight, self.linear_qkv.weight_scale, self.linear_qkv.weight_scale_2
@@ -774,14 +775,20 @@ class Magi2AttentionTP4(nn.Module):
                     q8_head_bf16 = comm.seq_to_head(q8_send_bf16, out=q8_head_dst, head_first=True)
                     comm._ev_b.record(comm.comm_stream)
                 k8_local, k_scale_local = quant_k_smooth_fp8_local_for_a2a(k, k_mean_all)
-                kv_pack = torch.cat((k8_local.view(torch.bfloat16), v), dim=-1).contiguous()  # [rows, 8, 192] BF16
+                kv_pack_elems = rows * self.num_heads_kv * (self.head_dim // 2 + self.head_dim)
+                kv_pack = work_bufs[0][:kv_pack_elems].view(rows, self.num_heads_kv, self.head_dim // 2 + self.head_dim)
+                kv_pack[:, :, : self.head_dim // 2].copy_(k8_local.view(torch.bfloat16))
+                kv_pack[:, :, self.head_dim // 2 :].copy_(v)
                 qk_scales_local = torch.cat((q_scale_local, k_scale_local), dim=-1).contiguous()  # [rows//128, 72] FP32
                 del k, v, k8_local, q_scale_local, k_scale_local, k_mean_all
                 main_stream.wait_event(comm._ev_b)
             else:
                 q8_head_bf16 = comm.seq_to_head(q8_send_bf16, out=q8_head_dst, head_first=True)
                 k8_local, k_scale_local = quant_k_smooth_fp8_local_for_a2a(k, k_mean_all)
-                kv_pack = torch.cat((k8_local.view(torch.bfloat16), v), dim=-1).contiguous()
+                kv_pack_elems = rows * self.num_heads_kv * (self.head_dim // 2 + self.head_dim)
+                kv_pack = work_bufs[0][:kv_pack_elems].view(rows, self.num_heads_kv, self.head_dim // 2 + self.head_dim)
+                kv_pack[:, :, : self.head_dim // 2].copy_(k8_local.view(torch.bfloat16))
+                kv_pack[:, :, self.head_dim // 2 :].copy_(v)
                 qk_scales_local = torch.cat((q_scale_local, k_scale_local), dim=-1).contiguous()
                 del k, v, k8_local, q_scale_local, k_scale_local, k_mean_all
             del q8_local, q8_send_bf16  # `work_bufs[1][:half_elems]` is now free for `v8_t`!
@@ -815,6 +822,7 @@ class Magi2AttentionTP4(nn.Module):
                 ref_active=ref_active,
                 out=work_bufs[0],
                 v8_work_buf=work_bufs[1][:half_elems],
+                spark_step_tau=spark_step_tau,
             )
             del q8_h, k8_h, v_h, kv_head, q8_head_bf16, q_scale_h, k_scale_h, k_mean_local
             out = comm.head_to_seq(attn_out, out=work_bufs[1], head_first=True)
@@ -920,7 +928,7 @@ class Magi2DenseMLP(nn.Module):
     ) -> Optional[torch.Tensor]:
         rows = x8.shape[0]
         out = None if mhc_target is not None else torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=x8.device)
-        chunk = 16384
+        chunk = 4096
 
         def _emit_mlp(
             i0: int,
@@ -1679,6 +1687,7 @@ class Magi2TransformerLayerTP4(nn.Module):
         ref_active: Optional[torch.Tensor] = None,
         work_bufs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         moe_runtime: Optional[tuple[Any, torch.Tensor, int]] = None,
+        spark_step_tau: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         rows = x.shape[0]
         s = x.view(rows, self.n, -1)
@@ -1698,6 +1707,7 @@ class Magi2TransformerLayerTP4(nn.Module):
             ref_active=ref_active,
             mhc_target=(s, h_post, h_res),
             work_bufs=work_bufs,
+            spark_step_tau=spark_step_tau if self.is_moe else None,
         )
         del xn_box, h_post, h_res
 
@@ -2072,6 +2082,49 @@ def _shift_schedule(steps: int, shift: float) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
+def _compute_spark_step_tau(
+    step_index: torch.Tensor,
+    steps: int,
+    sparse_tau: Optional[torch.Tensor],
+    sparse_tau_min: Optional[torch.Tensor],
+    sparse_start_percent: Optional[torch.Tensor],
+    *,
+    step_count: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Compute per-step Spark-Attn-Adaptive tau on GPU with high-noise `t^4` taper (zero host sync).
+
+    Returns `-1.0` (exact dense fast-path) when disabled (`sparse_tau <= 0`) or during early warmup
+    steps (`step_index / steps < sparse_start_percent`).
+    """
+    if sparse_tau is None:
+        return None
+    tau = sparse_tau.reshape(1).to(torch.float32)
+    tau_min = (
+        sparse_tau_min.reshape(1).to(torch.float32)
+        if sparse_tau_min is not None
+        else torch.zeros_like(tau)
+    )
+    start_pct = (
+        sparse_start_percent.reshape(1).to(torch.float32)
+        if sparse_start_percent is not None
+        else torch.zeros_like(tau)
+    )
+    step_f = step_index.reshape(1).to(torch.float32)
+    denom_steps = (
+        step_count.reshape(1).to(torch.float32).clamp(min=1.0)
+        if step_count is not None
+        else torch.full((1,), float(max(steps, 1)), dtype=torch.float32, device=tau.device)
+    )
+    frac = step_f / denom_steps
+    t_unshifted = (1.0 - step_f / (denom_steps - 1.0).clamp(min=1.0)).clamp(0.0, 1.0)
+    use_taper = (tau_min > 0.0) & (tau_min < tau)
+    t4 = t_unshifted * t_unshifted * t_unshifted * t_unshifted
+    tapered = tau - (tau - tau_min) * t4
+    active_tau = torch.where(use_taper, tapered, tau)
+    is_sparse = (tau > 0.0) & (frac >= start_pct)
+    return torch.where(is_sparse, active_tau, torch.full_like(active_tau, -1.0))
+
+
 class Magi2VideoAudioDenoiser(nn.Module):
     """Single Euler denoising step over packed `[1, V_max + A, 64]` video+audio latents.
 
@@ -2210,6 +2263,10 @@ class Magi2VideoAudioDenoiser(nn.Module):
         first_frame_latent: Optional[torch.Tensor] = None,
         first_frame_hw: Optional[torch.Tensor] = None,
         has_first_frame: Optional[torch.Tensor] = None,
+        sparse_tau: Optional[torch.Tensor] = None,
+        sparse_tau_min: Optional[torch.Tensor] = None,
+        sparse_start_percent: Optional[torch.Tensor] = None,
+        step_count: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """One shifted Euler step on `latents [1, V_max + A, 64]` FP32 -> `[1, V_max + A, 64]` FP32."""
         del seed
@@ -2371,7 +2428,7 @@ class Magi2VideoAudioDenoiser(nn.Module):
         from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import allocate_sm120_moe_workspace
 
         d_head = MOE_SPLIT_MERGE_INTERMEDIATE // MOE_NUM_HEADS
-        moe_row_chunk = min(ctx.total_rows, 65536)
+        moe_row_chunk = min(ctx.total_rows, 32768)
         moe_ws = allocate_sm120_moe_workspace(
             state_E=MOE_NUM_EXPERTS,
             weight_E=MOE_NUM_EXPERTS,
@@ -2400,6 +2457,14 @@ class Magi2VideoAudioDenoiser(nn.Module):
 
         v_act_arg = v_active if (self.v_max > self.v_min or self.ref_max > 0) else None
         ref_act_arg = ref_act if has_ref_slot else None
+        spark_step_tau = _compute_spark_step_tau(
+            step,
+            self.steps,
+            sparse_tau,
+            sparse_tau_min,
+            sparse_start_percent,
+            step_count=step_count,
+        )
         for layer in self.transformer.block.layers:
             hidden = layer(
                 hidden,
@@ -2414,6 +2479,7 @@ class Magi2VideoAudioDenoiser(nn.Module):
                 ref_active=ref_act_arg,
                 work_bufs=work_bufs,
                 moe_runtime=moe_runtime,
+                spark_step_tau=spark_step_tau if layer.is_moe else None,
             )
         self.comm._dma_scratch = None
         del local_rope, work_bufs, buf_a, buf_b, dma_scratch, moe_runtime, moe_ws, csf_s1, csf_s2, csf_dummy_ids
@@ -2599,6 +2665,10 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         first_frame_latent: Optional[torch.Tensor] = None,
         first_frame_hw: Optional[torch.Tensor] = None,
         has_first_frame: Optional[torch.Tensor] = None,
+        sparse_tau: Optional[torch.Tensor] = None,
+        sparse_tau_min: Optional[torch.Tensor] = None,
+        sparse_start_percent: Optional[torch.Tensor] = None,
+        step_count: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """One shifted Euler step on full `latents [1, max_patch_tokens, 64]` FP32 -> `[1, max_patch_tokens, 64]` FP32."""
         del seed
@@ -2752,7 +2822,7 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import allocate_sm120_moe_workspace
 
         d_head = MOE_SPLIT_MERGE_INTERMEDIATE // MOE_NUM_HEADS
-        moe_row_chunk = min(ctx.total_rows, 65536)
+        moe_row_chunk = min(ctx.total_rows, 32768)
         moe_ws = allocate_sm120_moe_workspace(
             state_E=MOE_NUM_EXPERTS,
             weight_E=MOE_NUM_EXPERTS,
@@ -2778,6 +2848,14 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         csf_dummy_ids = torch.zeros((1,), dtype=torch.int32, device=device)
         moe_runtime = (moe_ws, self.moe_unit_scale, moe_row_chunk, csf_s1, csf_s2, csf_dummy_ids)
 
+        spark_step_tau = _compute_spark_step_tau(
+            step,
+            self.steps,
+            sparse_tau,
+            sparse_tau_min,
+            sparse_start_percent,
+            step_count=step_count,
+        )
         for layer in self.transformer.block.layers:
             hidden = layer(
                 hidden,
@@ -2792,6 +2870,7 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
                 ref_active=a_active,
                 work_bufs=work_bufs,
                 moe_runtime=moe_runtime,
+                spark_step_tau=spark_step_tau if layer.is_moe else None,
             )
         self.comm._dma_scratch = None
         del local_rope, work_bufs, buf_a, buf_b, dma_scratch, moe_runtime, moe_ws, csf_s1, csf_s2, csf_dummy_ids

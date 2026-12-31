@@ -44,9 +44,11 @@ from ignition.preparation.frontend import (
     video_settings,
 )
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.module_images import ModuleImages
 from ignition.preparation.rebuild_manifest import WeightDeclaration, declare_weights
 from ignition.preparation.runtime_core import (
     CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
+    RecordedExportGraph,
     capture_graph,
     instantiate_graph,
     record_export_graph,
@@ -147,6 +149,11 @@ _ENCODE_INPUTS: tuple[str, ...] = (
     "vision_token_indices",
     "vision_feature_slot",
 )
+_MAGI2_CORE_PARAMETERS: tuple[dict[str, Any], ...] = (
+    contract_lib.core_parameter("sparse_tau", 0.0, minimum=0.0, maximum=10.0),
+    contract_lib.core_parameter("sparse_tau_min", 0.0, minimum=0.0, maximum=10.0),
+    contract_lib.core_parameter("sparse_start_percent", 1.0, minimum=0.0, maximum=1.0),
+)
 _DENOISE_INPUTS: tuple[str, ...] = (
     "request_state_rows",
     "row_slot_ids",
@@ -158,6 +165,9 @@ _DENOISE_INPUTS: tuple[str, ...] = (
     "video_frames",
     "diffusion_step_count",
     "diffusion_step_index",
+    "sparse_tau",
+    "sparse_tau_min",
+    "sparse_start_percent",
 )
 _DECODE_INPUTS: tuple[str, ...] = (
     "request_state_rows",
@@ -318,6 +328,9 @@ class _Magi2ExecutionBuffers:
     video_frames: torch.Tensor
     diffusion_step_count: torch.Tensor
     diffusion_step_index: torch.Tensor
+    sparse_tau: torch.Tensor
+    sparse_tau_min: torch.Tensor
+    sparse_start_percent: torch.Tensor
     token_ids: torch.Tensor
     query_lengths: torch.Tensor
     prefill_positions: torch.Tensor
@@ -395,6 +408,9 @@ class _Magi2ExecutionBuffers:
             video_frames=zeros((slots,), torch.int32),
             diffusion_step_count=zeros((slots,), torch.int32),
             diffusion_step_index=zeros((slots,), torch.int32),
+            sparse_tau=zeros((slots,), torch.float32),
+            sparse_tau_min=zeros((slots,), torch.float32),
+            sparse_start_percent=torch.ones((slots,), dtype=torch.float32, device=device),
             token_ids=zeros((max_input_tokens,), torch.int32),
             query_lengths=zeros((slots,), torch.int32),
             prefill_positions=zeros((max_input_tokens, 3), torch.int64),
@@ -427,6 +443,9 @@ class _Magi2ExecutionBuffers:
             "video_frames": self.video_frames,
             "diffusion_step_count": self.diffusion_step_count,
             "diffusion_step_index": self.diffusion_step_index,
+            "sparse_tau": self.sparse_tau,
+            "sparse_tau_min": self.sparse_tau_min,
+            "sparse_start_percent": self.sparse_start_percent,
             "token_ids": self.token_ids,
             "query_lengths": self.query_lengths,
             "prefill_positions": self.prefill_positions,
@@ -455,6 +474,9 @@ class _Magi2ExecutionBuffers:
             self.video_frames,
             self.diffusion_step_count,
             self.diffusion_step_index,
+            self.sparse_tau,
+            self.sparse_tau_min,
+            self.sparse_start_percent,
             self.token_ids,
             self.query_lengths,
             self.prefill_positions,
@@ -683,6 +705,10 @@ class _Magi2DenoiseForward(nn.Module):
             first_frame_latent=ff_latent,
             first_frame_hw=ff_hw.reshape(2),
             has_first_frame=has_ff.reshape(1),
+            sparse_tau=self.exec_buffers.sparse_tau[:1],
+            sparse_tau_min=self.exec_buffers.sparse_tau_min[:1],
+            sparse_start_percent=self.exec_buffers.sparse_start_percent[:1],
+            step_count=self.exec_buffers.diffusion_step_count[:1],
             **extra_kwargs,
         )
         del current_latents, prompt_embeds, prompt_embeds_in, ref_latents, ref_items, ff_latent
@@ -874,6 +900,9 @@ def _seed_buffers_for_capture(
     buffers.video_frames.fill_(variant.saved_frames)
     buffers.diffusion_step_count.fill_(steps)
     buffers.diffusion_step_index.fill_(0)
+    buffers.sparse_tau.fill_(0.0)
+    buffers.sparse_tau_min.fill_(0.0)
+    buffers.sparse_start_percent.fill_(1.0)
     buffers.token_ids.fill_(1)
     buffers.query_lengths.fill_(min(token_capacity, max(drop_idx + 8, 16)))
     buffers.prefill_positions.zero_()
@@ -1454,6 +1483,11 @@ def prepare_rank(
                 drop_idx=drop_idx,
                 steps=params.steps,
             )
+            if signatures[name].kind == "diffusion_denoise":
+                # Exercise the Spark-Attn-Adaptive branch during warmup so every Triton kernel compiles cleanly.
+                buffers.sparse_tau.fill_(1.40)
+                buffers.sparse_tau_min.fill_(0.60)
+                buffers.sparse_start_percent.fill_(0.0)
             dist.barrier(group=group)
             with load_ctx():
                 with torch.cuda.stream(stream):
@@ -1476,12 +1510,16 @@ def prepare_rank(
 
         total_graphs = len(capture_order)
         max_local_rows = max((d.local_rows for d in all_denoisers), default=0)
-        denoise_prime_bytes = max_local_rows * (4 * HIDDEN_SIZE + 2 * 8192) * 2 + int(2.25 * (1 << 30))
+        denoise_prime_bytes = max_local_rows * (4 * HIDDEN_SIZE + 2 * 8192) * 2 + int(1.20 * (1 << 30))
         max_hw = max((v.width * v.height for v in variants), default=0)
         decode_prime_bytes = int(6.5 * (1 << 30)) if max_hw >= 720 * 960 else int(3.5 * (1 << 30))
         prime_bytes = ((max(denoise_prime_bytes, decode_prime_bytes) + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
         pool_primed = False
         first_decode_logged = False
+        use_recorded_template = (
+            core_storage is not None
+            and ModuleImages.current() is not None
+        )
         for idx, name in enumerate(capture_order, 1):
             forward_mod = forwards[name]
             sample_v, sample_tok = _sample_for(name)
@@ -1494,7 +1532,11 @@ def prepare_rank(
                 steps=params.steps,
             )
             dist.barrier(group=group)
-            graph = capture_graph(retain_graphs=config.retain_graphs)
+            graph = (
+                torch.cuda.CUDAGraph(keep_graph=True)
+                if use_recorded_template
+                else capture_graph(retain_graphs=config.retain_graphs)
+            )
             with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
                 if not pool_primed:
                     _primed = torch.empty((prime_bytes,), dtype=torch.uint8, device=torch_device)
@@ -1504,7 +1546,29 @@ def prepare_rank(
             stream.synchronize()
             dist.barrier(group=group)
 
-            if core_storage is not None:
+            if use_recorded_template:
+                import flare_heliopause
+
+                assert core_storage is not None
+                images = ModuleImages.current()
+                assert images is not None
+                recorded_id = images.native.record_template(int(graph.raw_cuda_graph()), 0)
+                ctx_handle, _ = flare_heliopause.current_context()
+                pools = [core_storage.pool, core_storage.graph_pool]
+                for attr in ("_cublas_workspace_pool", "_retained_pool"):
+                    extra_pool = getattr(core_storage, attr, None)
+                    if extra_pool is not None:
+                        pools.append(extra_pool)
+                recorded = RecordedExportGraph(
+                    images.native,
+                    recorded_id,
+                    ctx_handle,
+                    pools,
+                    owners=(forward_mod,),
+                )
+                graph.reset()
+                graphs[name] = recorded
+            elif core_storage is not None:
                 has_metadata = getattr(graph, "_flare_graph_metadata", None) is not None
                 inst_flags = (
                     None
@@ -1517,9 +1581,11 @@ def prepare_rank(
                     owners=(forward_mod,),
                     instantiation_flags=inst_flags,
                 )
-            elif config.retain_graphs:
-                instantiate_graph(graph)
-            graphs[name] = graph
+                graphs[name] = graph
+            else:
+                if config.retain_graphs:
+                    instantiate_graph(graph)
+                graphs[name] = graph
             if idx % 10 == 0 or signatures[name].kind in ("diffusion_denoise", "diffusion_encode"):
                 _trim_host()
             is_first_decode = signatures[name].kind == "diffusion_decode" and not first_decode_logged
@@ -1561,7 +1627,10 @@ def prepare_rank(
     vision_input_table = {"vision": contract_lib.vision_inputs(vision_input_fields)}
     diffusion_input_table = {
         "diffusion_encode": contract_lib.diffusion_inputs("diffusion_encode"),
-        "diffusion_denoise": contract_lib.diffusion_inputs("diffusion_denoise"),
+        "diffusion_denoise": contract_lib.diffusion_inputs(
+            "diffusion_denoise",
+            core_parameters=_MAGI2_CORE_PARAMETERS,
+        ),
         "diffusion_decode": contract_lib.diffusion_inputs("diffusion_decode"),
     }
     continuation = contract_lib.state_view("state_pool", layout.row_bytes)
@@ -1601,9 +1670,10 @@ def prepare_rank(
             image_token_id=QWEN_IMAGE_TOKEN_ID,
             video_token_id=QWEN_VIDEO_TOKEN_ID,
         ),
+        core_parameters=_MAGI2_CORE_PARAMETERS,
         iteration_bounds=iter_bounds,
     )
-    identity_payload = f"mesmertech/MAGI-2-NVFP4:ref-v3-csf60s-16k-opt:{params.steps}:" + ",".join(
+    identity_payload = f"mesmertech/MAGI-2-NVFP4:ref-v4-csf60s-16k-spark:{params.steps}:" + ",".join(
         f"{v.label}:{v.patch_tokens}" for v in variants
     )
     resolved_identity = hashlib.sha256(identity_payload.encode("utf-8")).hexdigest()
