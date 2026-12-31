@@ -1398,6 +1398,7 @@ def _sage_fp8_prequant_sinks_kernel(
     REF_ACT_PTR,
     TEXT_LEN_PTR,
     STEP_TAU_PTR,
+    HEAD_OFFSET,
     S_TOTAL,
     V_MAX,
     REF_END,
@@ -1416,13 +1417,15 @@ def _sage_fp8_prequant_sinks_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     HAS_SPARK: tl.constexpr = False,
+    OUT_FP8_PACKED: tl.constexpr = False,
 ):
     """Fused SM120 SageFP8 FlashAttention on pre-quantized FP8 Q/K with in-register `q · k_mean` sink shift."""
     if HAS_SPARK:
         if tl.load(STEP_TAU_PTR) > 0.0:
             return
     pid_m = tl.program_id(0)
-    h = tl.program_id(1)
+    h_local = tl.program_id(1)
+    h = HEAD_OFFSET + h_local
     kv_h = h // PER_KV
 
     rm = pid_m * BM + tl.arange(0, BM)
@@ -1445,8 +1448,13 @@ def _sage_fp8_prequant_sinks_kernel(
         | ((tile_end > REF_END) & (tile_start < valid_end))
     )
     if not tile_has_active:
-        o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
-        tl.store(o_ptrs, tl.zeros((BM, D), dtype=tl.bfloat16), mask=m_mask[:, None])
+        if OUT_FP8_PACKED:
+            o_row_base = Out + rm.to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh
+            tl.store(o_row_base[:, None] + rd[None, :], tl.zeros((BM, D), dtype=tl.uint8), mask=m_mask[:, None])
+            tl.store((o_row_base + D).to(tl.pointer_type(tl.float32)), tl.zeros((BM,), dtype=tl.float32), mask=m_mask)
+        else:
+            o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh + rd[None, :]
+            tl.store(o_ptrs, tl.zeros((BM, D), dtype=tl.bfloat16), mask=m_mask[:, None])
         return
 
     q_base = Q8 + h.to(tl.int64) * stride_q8_h
@@ -1534,7 +1542,6 @@ def _sage_fp8_prequant_sinks_kernel(
         m_i = m_ij
 
     # Exact in-register sink shift for K-smoothing: `q_dequant · k_mean * sm_scale * log2(e)`.
-    # Eliminates both the `[H, Q_SPAD]` HBM `QShift` tensor and any PCIe transfer of `q_shift`!
     vs = tl.load(VScale + kv_h.to(tl.int64) * D + rd)
     km = tl.load(KMean + kv_h.to(tl.int64) * D + rd).to(tl.float32)
     q_shift_log2 = tl.sum(q.to(tl.float32) * km[None, :], axis=1) * qs_scaled
@@ -1550,8 +1557,15 @@ def _sage_fp8_prequant_sinks_kernel(
         | ((rm >= REF_END) & (rm < valid_end))
     )
     out = tl.where(q_ok[:, None], out, 0.0)
-    o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
-    tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
+    if OUT_FP8_PACKED:
+        row_sc = tl.maximum(tl.max(tl.abs(out), axis=1) / 448.0, 1e-12)
+        out_q8 = tl.clamp(out / row_sc[:, None], -448.0, 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        o_row_base = Out + rm.to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh
+        tl.store(o_row_base[:, None] + rd[None, :], out_q8, mask=m_mask[:, None])
+        tl.store((o_row_base + D).to(tl.pointer_type(tl.float32)), row_sc, mask=m_mask)
+    else:
+        o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh + rd[None, :]
+        tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
 
 
 # ---------------------------------------------------------------------------
@@ -2280,7 +2294,7 @@ def _spark_route_kernel(
 
 
 @triton.jit
-def _sage_fp8_spark_sinks_kernel(
+def _sage_fp8_spark_vid_kernel(
     Q8,
     K8,
     K8Ord,
@@ -2304,6 +2318,7 @@ def _sage_fp8_spark_sinks_kernel(
     REF_ACT_PTR,
     TEXT_LEN_PTR,
     STEP_TAU_PTR,
+    HEAD_OFFSET,
     S_TOTAL,
     V_MAX,
     REF_END,
@@ -2324,39 +2339,35 @@ def _sage_fp8_spark_sinks_kernel(
     D: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    OUT_FP8_PACKED: tl.constexpr = False,
 ):
-    """Fused SM120 FP8 Spark-Attn-Adaptive: routed exact blocks + per-row summary + exact ref/audio/text + sinks."""
+    """Zero-spill Spark-Attn-Adaptive video-query kernel (routed exact + summary + exact ref/audio/text + sinks).
+
+    Processes ONLY query rows `< v_act` and scatters exclusively to `[0 : v_act)` via `Ord` (never touches `>= v_act`).
+    """
     if tl.load(STEP_TAU_PTR) <= 0.0:
         return
     pid_m = tl.program_id(0)
-    h = tl.program_id(1)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    if pid_m * BM >= v_act:
+        return
+
+    h_local = tl.program_id(1)
+    h = HEAD_OFFSET + h_local
     kv_h = h // PER_KV
 
     rm = pid_m * BM + tl.arange(0, BM)
     m_mask = rm < S_TOTAL
+    q_active = m_mask & (rm < v_act)
     rd = tl.arange(0, D)
     rbn = tl.arange(0, BN)
     log2s = SM_SCALE * 1.4426950408889634
 
-    v_act = tl.load(V_ACT_PTR).to(tl.int32)
     ref_act = tl.load(REF_ACT_PTR).to(tl.int32)
     text_len = tl.load(TEXT_LEN_PTR).to(tl.int32)
     ref_valid_end = V_MAX + ref_act
     valid_end = VA_LEN + text_len
 
-    tile_start = pid_m * BM
-    tile_end = tile_start + BM
-    tile_has_active = (
-        (tile_start < v_act)
-        | ((ref_act > 0) & (tile_end > V_MAX) & (tile_start < ref_valid_end))
-        | ((tile_end > REF_END) & (tile_start < valid_end))
-    )
-    if not tile_has_active:
-        o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
-        tl.store(o_ptrs, tl.zeros((BM, D), dtype=tl.bfloat16), mask=m_mask[:, None])
-        return
-
-    is_vid_tile = tile_start < v_act
     q_base = Q8 + h.to(tl.int64) * stride_q8_h
     k_head_raster = K8 + kv_h.to(tl.int64) * stride_k8_g
     ks_head_raster = KScale + kv_h.to(tl.int64) * NUM_K_BLKS
@@ -2367,80 +2378,82 @@ def _sage_fp8_spark_sinks_kernel(
     n_full = v_act // BN
     n_vid_blks = (v_act + BN - 1) // BN
 
+    r_ord_raw = tl.load(Ord + kv_h.to(tl.int64) * S_TOTAL + rm, mask=q_active, other=0)
+    r_ord = tl.where(q_active, r_ord_raw, 0)
+    q = tl.load(q_base + r_ord[:, None].to(tl.int64) * stride_q8_s + rd[None, :], mask=q_active[:, None], other=0.0)
+    qs_row = tl.load(QScale + h.to(tl.int64) * NUM_Q_BLKS + (r_ord >> 7), mask=q_active, other=0.0) * log2s
+
     m_i = tl.full((BM,), float("-inf"), dtype=tl.float32)
     l_i = tl.zeros((BM,), dtype=tl.float32)
     acc = tl.zeros((BM, D), dtype=tl.float32)
 
-    if is_vid_tile:
-        q_active = m_mask & (rm < v_act)
-        r_ord_raw = tl.load(Ord + kv_h.to(tl.int64) * S_TOTAL + rm, mask=q_active, other=0)
-        r_ord = tl.where(q_active, r_ord_raw, rm)
-        q = tl.load(q_base + r_ord[:, None].to(tl.int64) * stride_q8_s + rd[None, :], mask=q_active[:, None], other=0.0)
-        qs_row = tl.load(QScale + h.to(tl.int64) * NUM_Q_BLKS + (r_ord >> 7), mask=q_active, other=0.0) * log2s
+    n_routed = tl.load(BlkCnt + h.to(tl.int64) * NUM_Q_BLKS + pid_m)
+    my_idx = BlkIdx + (h.to(tl.int64) * NUM_Q_BLKS + pid_m) * NUM_K_BLKS
+    for i in range(0, n_routed):
+        nb = tl.load(my_idx + i).to(tl.int32)
+        k_blk = tl.load(k_head_ord + (nb * BN + rbn[:, None]).to(tl.int64) * D + rd[None, :])
+        s_k = qs_row * tl.load(ks_head_ord + nb)
+        qk_raw = tl.dot(q, tl.trans(k_blk))
+        if nb < n_full:
+            qk = qk_raw * s_k[:, None]
+        else:
+            ok = (nb * BN + rbn) < v_act
+            qk = tl.where(ok[None, :], qk_raw * s_k[:, None], float("-inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.math.exp2(m_i - m_ij)
+        p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+        acc = acc * alpha[:, None]
+        v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+        acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+        l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+        m_i = m_ij
 
-        n_routed = tl.load(BlkCnt + h.to(tl.int64) * NUM_Q_BLKS + pid_m)
-        my_idx = BlkIdx + (h.to(tl.int64) * NUM_Q_BLKS + pid_m) * NUM_K_BLKS
-        for i in range(0, n_routed):
-            nb = tl.load(my_idx + i).to(tl.int32)
-            k_blk = tl.load(k_head_ord + (nb * BN + rbn[:, None]).to(tl.int64) * D + rd[None, :])
-            s_k = qs_row * tl.load(ks_head_ord + nb)
-            qk_raw = tl.dot(q, tl.trans(k_blk))
-            if nb < n_full:
-                qk = qk_raw * s_k[:, None]
-            else:
-                ok = (nb * BN + rbn) < v_act
-                qk = tl.where(ok[None, :], qk_raw * s_k[:, None], float("-inf"))
+    n_sum_tiles = (n_vid_blks + BN - 1) // BN
+    my_bits = UnroutedBits + (h.to(tl.int64) * NUM_Q_BLKS + pid_m) * BITS_WORDS
+    sk_head = SumK8 + h.to(tl.int64) * SUM_PAD * D
+    sks_head = SumKScale + h.to(tl.int64) * SUM_PAD
+    sb_head = SumBias + h.to(tl.int64) * SUM_PAD
+    sv_head = SumV8_T + h.to(tl.int64) * NUM_SUM_TILES * D * BN
+    word_lane = rbn >> 5
+    bit_lane = (1 << (rbn & 31)).to(tl.uint32)
+    for st in range(0, n_sum_tiles):
+        wd0 = st * 4
+        w0 = tl.load(my_bits + wd0, mask=wd0 < BITS_WORDS, other=0).to(tl.uint32)
+        w1 = tl.load(my_bits + wd0 + 1, mask=(wd0 + 1) < BITS_WORDS, other=0).to(tl.uint32)
+        w2 = tl.load(my_bits + wd0 + 2, mask=(wd0 + 2) < BITS_WORDS, other=0).to(tl.uint32)
+        w3 = tl.load(my_bits + wd0 + 3, mask=(wd0 + 3) < BITS_WORDS, other=0).to(tl.uint32)
+        if (w0 | w1 | w2 | w3) != 0:
+            word_v = tl.where(
+                word_lane == 0,
+                w0,
+                tl.where(word_lane == 1, w1, tl.where(word_lane == 2, w2, w3)),
+            )
+            is_unr = (word_v & bit_lane) != 0
+            sb_idx = st * BN + rbn
+            sk_blk = tl.load(sk_head + sb_idx[:, None].to(tl.int64) * D + rd[None, :])
+            sk_sc = tl.load(sks_head + sb_idx)
+            sbias = tl.load(sb_head + sb_idx)
+            qk = tl.dot(q, tl.trans(sk_blk)) * (qs_row[:, None] * sk_sc[None, :]) + sbias[None, :]
+            qk = tl.where(is_unr[None, :], qk, float("-inf"))
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
             alpha = tl.math.exp2(m_i - m_ij)
             p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
             acc = acc * alpha[:, None]
-            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
-            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+            sv_t = tl.load(sv_head + st.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(sv_t), acc)
             l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
             m_i = m_ij
 
-        n_sum_tiles = (n_vid_blks + BN - 1) // BN
-        my_bits = UnroutedBits + (h.to(tl.int64) * NUM_Q_BLKS + pid_m) * BITS_WORDS
-        sk_head = SumK8 + h.to(tl.int64) * SUM_PAD * D
-        sks_head = SumKScale + h.to(tl.int64) * SUM_PAD
-        sb_head = SumBias + h.to(tl.int64) * SUM_PAD
-        sv_head = SumV8_T + h.to(tl.int64) * NUM_SUM_TILES * D * BN
-        word_lane = rbn >> 5
-        bit_lane = (1 << (rbn & 31)).to(tl.uint32)
-        for st in range(0, n_sum_tiles):
-            wd0 = st * 4
-            w0 = tl.load(my_bits + wd0, mask=wd0 < BITS_WORDS, other=0).to(tl.uint32)
-            w1 = tl.load(my_bits + wd0 + 1, mask=(wd0 + 1) < BITS_WORDS, other=0).to(tl.uint32)
-            w2 = tl.load(my_bits + wd0 + 2, mask=(wd0 + 2) < BITS_WORDS, other=0).to(tl.uint32)
-            w3 = tl.load(my_bits + wd0 + 3, mask=(wd0 + 3) < BITS_WORDS, other=0).to(tl.uint32)
-            if (w0 | w1 | w2 | w3) != 0:
-                word_v = tl.where(
-                    word_lane == 0,
-                    w0,
-                    tl.where(word_lane == 1, w1, tl.where(word_lane == 2, w2, w3)),
-                )
-                is_unr = (word_v & bit_lane) != 0
-                sb_idx = st * BN + rbn
-                sk_blk = tl.load(sk_head + sb_idx[:, None].to(tl.int64) * D + rd[None, :])
-                sk_sc = tl.load(sks_head + sb_idx)
-                sbias = tl.load(sb_head + sb_idx)
-                qk = tl.dot(q, tl.trans(sk_blk)) * (qs_row[:, None] * sk_sc[None, :]) + sbias[None, :]
-                qk = tl.where(is_unr[None, :], qk, float("-inf"))
-                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-                alpha = tl.math.exp2(m_i - m_ij)
-                p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
-                acc = acc * alpha[:, None]
-                sv_t = tl.load(sv_head + st.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
-                acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(sv_t), acc)
-                l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
-                m_i = m_ij
-
-        if ref_act > 0:
-            ref_start_blk = V_MAX // BN
-            ref_end_blk = (ref_valid_end + BN - 1) // BN
-            for nb in range(ref_start_blk, ref_end_blk):
+    # Unified exact tail key pass over [V_MAX : ref_valid_end) and [REF_END : valid_end) (1 loop instead of 2 -> lower reg pressure!).
+    for seg in range(0, 2):
+        seg_lo = V_MAX if seg == 0 else REF_END
+        seg_hi = ref_valid_end if seg == 0 else valid_end
+        if seg_hi > seg_lo:
+            s_blk = seg_lo // BN
+            e_blk = (seg_hi + BN - 1) // BN
+            for nb in range(s_blk, e_blk):
                 rn = nb * BN + rbn
-                ok = (rn >= V_MAX) & (rn < ref_valid_end)
+                ok = (rn >= seg_lo) & (rn < seg_hi)
                 k_blk = tl.load(k_head_raster + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
                 s_k = qs_row * tl.load(ks_head_raster + nb)
                 qk = tl.dot(q, tl.trans(k_blk)) * s_k[:, None]
@@ -2454,74 +2467,155 @@ def _sage_fp8_spark_sinks_kernel(
                 l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
                 m_i = m_ij
 
-        at_start_blk = REF_END // BN
-        at_end_blk = (valid_end + BN - 1) // BN
-        for nb in range(at_start_blk, at_end_blk):
-            rn = nb * BN + rbn
-            ok = (rn >= REF_END) & (rn < valid_end)
-            k_blk = tl.load(k_head_raster + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
-            s_k = qs_row * tl.load(ks_head_raster + nb)
-            qk = tl.dot(q, tl.trans(k_blk)) * s_k[:, None]
-            qk = tl.where(ok[None, :], qk, float("-inf"))
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            alpha = tl.math.exp2(m_i - m_ij)
-            p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
-            acc = acc * alpha[:, None]
-            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
-            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
-            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
-            m_i = m_ij
-
-        vs = tl.load(VScale + kv_h.to(tl.int64) * D + rd)
-        km = tl.load(KMean + kv_h.to(tl.int64) * D + rd).to(tl.float32)
-        q_shift_log2 = tl.sum(q.to(tl.float32) * km[None, :], axis=1) * qs_row
-        sv = tl.load(Sinks + h).to(tl.float32) * 1.4426950408889634 - q_shift_log2
-        m_f = tl.maximum(m_i, sv)
-        alpha_f = tl.math.exp2(m_i - m_f)
-        w_sink256 = tl.math.exp2(sv - m_f + 8.0)
-        out = (acc * (alpha_f[:, None] * vs[None, :])) / (l_i * alpha_f + w_sink256)[:, None]
-        out = tl.where(q_active[:, None], out, 0.0)
-        o_ptrs = Out + r_ord[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
-        tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
+    vs = tl.load(VScale + kv_h.to(tl.int64) * D + rd)
+    km = tl.load(KMean + kv_h.to(tl.int64) * D + rd).to(tl.float32)
+    q_shift_log2 = tl.sum(q.to(tl.float32) * km[None, :], axis=1) * qs_row
+    sv = tl.load(Sinks + h).to(tl.float32) * 1.4426950408889634 - q_shift_log2
+    m_f = tl.maximum(m_i, sv)
+    alpha_f = tl.math.exp2(m_i - m_f)
+    w_sink256 = tl.math.exp2(sv - m_f + 8.0)
+    out = (acc * (alpha_f[:, None] * vs[None, :])) / (l_i * alpha_f + w_sink256)[:, None]
+    if OUT_FP8_PACKED:
+        row_sc = tl.maximum(tl.max(tl.abs(out), axis=1) / 448.0, 1e-12)
+        out_q8 = tl.clamp(out / row_sc[:, None], -448.0, 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        o_row_base = Out + r_ord.to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh
+        tl.store(o_row_base[:, None] + rd[None, :], out_q8, mask=q_active[:, None])
+        tl.store((o_row_base + D).to(tl.pointer_type(tl.float32)), row_sc, mask=q_active)
     else:
-        q = tl.load(q_base + rm[:, None].to(tl.int64) * stride_q8_s + rd[None, :], mask=m_mask[:, None], other=0.0)
-        qs_scaled = tl.load(QScale + h.to(tl.int64) * NUM_Q_BLKS + pid_m) * log2s
+        o_ptrs = Out + r_ord[:, None].to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh + rd[None, :]
+        tl.store(o_ptrs, out.to(tl.bfloat16), mask=q_active[:, None])
 
-        for nb in range(0, n_full):
-            k_blk = tl.load(k_head_ord + (nb * BN + rbn[:, None]).to(tl.int64) * D + rd[None, :])
-            s_k = qs_scaled * tl.load(ks_head_ord + nb)
-            qk_raw = tl.dot(q, tl.trans(k_blk))
-            m_ij = tl.maximum(m_i, tl.max(qk_raw, axis=1) * s_k)
-            alpha = tl.math.exp2(m_i - m_ij)
-            p256 = tl.math.exp2(tl.fma(qk_raw, s_k, (8.0 - m_ij)[:, None]))
-            acc = acc * alpha[:, None]
-            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
-            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
-            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
-            m_i = m_ij
 
-        if n_full * BN < v_act:
-            rn = n_full * BN + rbn
-            ok = rn < v_act
-            k_blk = tl.load(k_head_ord + rn[:, None].to(tl.int64) * D + rd[None, :])
-            s_k = qs_scaled * tl.load(ks_head_ord + n_full)
-            qk = tl.dot(q, tl.trans(k_blk)) * s_k
-            qk = tl.where(ok[None, :], qk, float("-inf"))
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            alpha = tl.math.exp2(m_i - m_ij)
-            p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
-            acc = acc * alpha[:, None]
-            v_t = tl.load(v_head + n_full.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
-            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
-            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
-            m_i = m_ij
+@triton.jit
+def _sage_fp8_spark_tail_kernel(
+    Q8,
+    K8,
+    K8Ord,
+    V8_T,
+    QScale,
+    KScale,
+    KScaleOrd,
+    VScale,
+    KMean,
+    Sinks,
+    Out,
+    V_ACT_PTR,
+    REF_ACT_PTR,
+    TEXT_LEN_PTR,
+    STEP_TAU_PTR,
+    HEAD_OFFSET,
+    S_TOTAL,
+    V_MAX,
+    REF_END,
+    VA_LEN,
+    NUM_Q_BLKS,
+    NUM_K_BLKS,
+    stride_q8_h,
+    stride_q8_s,
+    stride_k8_g,
+    stride_k8_s,
+    stride_os,
+    stride_oh,
+    SM_SCALE: tl.constexpr,
+    PER_KV: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    OUT_FP8_PACKED: tl.constexpr = False,
+):
+    """Zero-spill Spark-Attn-Adaptive tail-query kernel (exact dense for ref/audio/text rows `>= v_act` + zero inactive)."""
+    if tl.load(STEP_TAU_PTR) <= 0.0:
+        return
+    pid_m = tl.program_id(0)
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    tile_start = pid_m * BM
+    tile_end = tile_start + BM
+    if tile_end <= v_act:
+        return
 
-        if ref_act > 0:
-            ref_start_blk = V_MAX // BN
-            ref_end_blk = (ref_valid_end + BN - 1) // BN
-            for nb in range(ref_start_blk, ref_end_blk):
+    h_local = tl.program_id(1)
+    h = HEAD_OFFSET + h_local
+    kv_h = h // PER_KV
+
+    rm = tile_start + tl.arange(0, BM)
+    m_mask = rm < S_TOTAL
+    tail_mask = m_mask & (rm >= v_act)
+    rd = tl.arange(0, D)
+    rbn = tl.arange(0, BN)
+    log2s = SM_SCALE * 1.4426950408889634
+
+    ref_act = tl.load(REF_ACT_PTR).to(tl.int32)
+    text_len = tl.load(TEXT_LEN_PTR).to(tl.int32)
+    ref_valid_end = V_MAX + ref_act
+    valid_end = VA_LEN + text_len
+
+    tile_has_tail_active = (
+        ((ref_act > 0) & (tile_end > V_MAX) & (tile_start < ref_valid_end))
+        | ((tile_end > REF_END) & (tile_start < valid_end))
+    )
+    if not tile_has_tail_active:
+        if OUT_FP8_PACKED:
+            o_row_base = Out + rm.to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh
+            tl.store(o_row_base[:, None] + rd[None, :], tl.zeros((BM, D), dtype=tl.uint8), mask=tail_mask[:, None])
+            tl.store((o_row_base + D).to(tl.pointer_type(tl.float32)), tl.zeros((BM,), dtype=tl.float32), mask=tail_mask)
+        else:
+            o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh + rd[None, :]
+            tl.store(o_ptrs, tl.zeros((BM, D), dtype=tl.bfloat16), mask=tail_mask[:, None])
+        return
+
+    q_base = Q8 + h.to(tl.int64) * stride_q8_h
+    k_head_raster = K8 + kv_h.to(tl.int64) * stride_k8_g
+    ks_head_raster = KScale + kv_h.to(tl.int64) * NUM_K_BLKS
+    k_head_ord = K8Ord + kv_h.to(tl.int64) * S_TOTAL * D
+    ks_head_ord = KScaleOrd + kv_h.to(tl.int64) * NUM_K_BLKS
+    v_head = V8_T + kv_h.to(tl.int64) * NUM_K_BLKS * D * BN
+
+    q = tl.load(q_base + rm[:, None].to(tl.int64) * stride_q8_s + rd[None, :], mask=tail_mask[:, None], other=0.0)
+    qs_scaled = tl.load(QScale + h.to(tl.int64) * NUM_Q_BLKS + pid_m) * log2s
+
+    m_i = tl.full((BM,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BM,), dtype=tl.float32)
+    acc = tl.zeros((BM, D), dtype=tl.float32)
+
+    n_full = v_act // BN
+    for nb in range(0, n_full):
+        k_blk = tl.load(k_head_ord + (nb * BN + rbn[:, None]).to(tl.int64) * D + rd[None, :])
+        s_k = qs_scaled * tl.load(ks_head_ord + nb)
+        qk_raw = tl.dot(q, tl.trans(k_blk))
+        m_ij = tl.maximum(m_i, tl.max(qk_raw, axis=1) * s_k)
+        alpha = tl.math.exp2(m_i - m_ij)
+        p256 = tl.math.exp2(tl.fma(qk_raw, s_k, (8.0 - m_ij)[:, None]))
+        acc = acc * alpha[:, None]
+        v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+        acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+        l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+        m_i = m_ij
+
+    if n_full * BN < v_act:
+        rn = n_full * BN + rbn
+        ok = rn < v_act
+        k_blk = tl.load(k_head_ord + rn[:, None].to(tl.int64) * D + rd[None, :])
+        s_k = qs_scaled * tl.load(ks_head_ord + n_full)
+        qk = tl.dot(q, tl.trans(k_blk)) * s_k
+        qk = tl.where(ok[None, :], qk, float("-inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.math.exp2(m_i - m_ij)
+        p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+        acc = acc * alpha[:, None]
+        v_t = tl.load(v_head + n_full.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+        acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+        l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+        m_i = m_ij
+
+    for seg in range(0, 2):
+        seg_lo = V_MAX if seg == 0 else REF_END
+        seg_hi = ref_valid_end if seg == 0 else valid_end
+        if seg_hi > seg_lo:
+            s_blk = seg_lo // BN
+            e_blk = (seg_hi + BN - 1) // BN
+            for nb in range(s_blk, e_blk):
                 rn = nb * BN + rbn
-                ok = (rn >= V_MAX) & (rn < ref_valid_end)
+                ok = (rn >= seg_lo) & (rn < seg_hi)
                 k_blk = tl.load(k_head_raster + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
                 s_k = qs_scaled * tl.load(ks_head_raster + nb)
                 qk = tl.dot(q, tl.trans(k_blk)) * s_k
@@ -2535,39 +2629,28 @@ def _sage_fp8_spark_sinks_kernel(
                 l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
                 m_i = m_ij
 
-        at_start_blk = REF_END // BN
-        at_end_blk = (valid_end + BN - 1) // BN
-        for nb in range(at_start_blk, at_end_blk):
-            rn = nb * BN + rbn
-            ok = (rn >= REF_END) & (rn < valid_end)
-            k_blk = tl.load(k_head_raster + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
-            s_k = qs_scaled * tl.load(ks_head_raster + nb)
-            qk = tl.dot(q, tl.trans(k_blk)) * s_k
-            qk = tl.where(ok[None, :], qk, float("-inf"))
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            alpha = tl.math.exp2(m_i - m_ij)
-            p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
-            acc = acc * alpha[:, None]
-            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
-            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
-            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
-            m_i = m_ij
-
-        vs = tl.load(VScale + kv_h.to(tl.int64) * D + rd)
-        km = tl.load(KMean + kv_h.to(tl.int64) * D + rd).to(tl.float32)
-        q_shift_log2 = tl.sum(q.to(tl.float32) * km[None, :], axis=1) * qs_scaled
-        sv = tl.load(Sinks + h).to(tl.float32) * 1.4426950408889634 - q_shift_log2
-        m_f = tl.maximum(m_i, sv)
-        alpha_f = tl.math.exp2(m_i - m_f)
-        w_sink256 = tl.math.exp2(sv - m_f + 8.0)
-        out = (acc * (alpha_f[:, None] * vs[None, :])) / (l_i * alpha_f + w_sink256)[:, None]
-        q_ok = m_mask & (((rm >= V_MAX) & (rm < ref_valid_end)) | ((rm >= REF_END) & (rm < valid_end)))
-        out = tl.where(q_ok[:, None], out, 0.0)
-        o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
-        tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
+    vs = tl.load(VScale + kv_h.to(tl.int64) * D + rd)
+    km = tl.load(KMean + kv_h.to(tl.int64) * D + rd).to(tl.float32)
+    q_shift_log2 = tl.sum(q.to(tl.float32) * km[None, :], axis=1) * qs_scaled
+    sv = tl.load(Sinks + h).to(tl.float32) * 1.4426950408889634 - q_shift_log2
+    m_f = tl.maximum(m_i, sv)
+    alpha_f = tl.math.exp2(m_i - m_f)
+    w_sink256 = tl.math.exp2(sv - m_f + 8.0)
+    out = (acc * (alpha_f[:, None] * vs[None, :])) / (l_i * alpha_f + w_sink256)[:, None]
+    q_ok = tail_mask & (((rm >= V_MAX) & (rm < ref_valid_end)) | ((rm >= REF_END) & (rm < valid_end)))
+    out = tl.where(q_ok[:, None], out, 0.0)
+    if OUT_FP8_PACKED:
+        row_sc = tl.maximum(tl.max(tl.abs(out), axis=1) / 448.0, 1e-12)
+        out_q8 = tl.clamp(out / row_sc[:, None], -448.0, 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        o_row_base = Out + rm.to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh
+        tl.store(o_row_base[:, None] + rd[None, :], out_q8, mask=tail_mask[:, None])
+        tl.store((o_row_base + D).to(tl.pointer_type(tl.float32)), row_sc, mask=tail_mask)
+    else:
+        o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h_local.to(tl.int64) * stride_oh + rd[None, :]
+        tl.store(o_ptrs, out.to(tl.bfloat16), mask=tail_mask[:, None])
 
 
-def attention_with_sinks_prequant_qk(
+def prepare_attention_prequant_qk(
     q8: torch.Tensor,
     k8: torch.Tensor,
     v_head: torch.Tensor,
@@ -2584,18 +2667,10 @@ def attention_with_sinks_prequant_qk(
     v_active: torch.Tensor | None = None,
     ref_max: int = 0,
     ref_active: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
     v8_work_buf: torch.Tensor | None = None,
     spark_step_tau: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """SM120 SageFP8 GQA FlashAttention consuming pre-quantized head-first FP8 `q8 [H, S, D]` and `k8 [G, S, D]`.
-
-    When `spark_step_tau` (`[1]` FP32 device scalar) is provided, enables runtime-switchable
-    CUDA-graph-safe Spark-Attn-Adaptive (zero extra graphs, zero extra VRAM inside `v8_work_buf`):
-    - `spark_step_tau <= 0.0`: executes the bit-identical dense SageFP8 kernel with Spark kernels early-returning.
-    - `spark_step_tau > 0.0`: executes Spark key grouping + anchor-weighted summary + Sol-Attn adaptive routing
-      on video/ref region `[0 : v_active)` while keeping short refs, audio, and text 100% exact dense.
-    """
+) -> dict[str, object]:
+    """Prepare V FP8 quantization (and Spark key-grouping/summary/routing if enabled) once for multi-wave attention."""
     heads, rows, dim = q8.shape
     groups = k8.shape[0]
     per_kv = heads // groups
@@ -2606,7 +2681,6 @@ def attention_with_sinks_prequant_qk(
     num_q_blks = rows // bm
     num_k_blks = rows // bn
 
-    dst = out.view(heads, rows, dim) if out is not None else torch.empty((heads, rows, dim), dtype=torch.bfloat16, device=device)
     sv = sinks.float().contiguous()
     text_len_i64 = text_length.reshape(1).to(torch.int64)
     has_vid_tail = v_min is not None and v_max is not None and v_active is not None and v_min < v_max
@@ -2630,6 +2704,33 @@ def attention_with_sinks_prequant_qk(
     k_scale_c = k_scale.contiguous()
     k_mean_c = k_mean.contiguous()
 
+    base_state: dict[str, object] = {
+        "q8": q8,
+        "k8": k8,
+        "q_scale_c": q_scale_c,
+        "k_scale_c": k_scale_c,
+        "v_scale": v_scale,
+        "k_mean_c": k_mean_c,
+        "sv": sv,
+        "v_act_t": v_act_t,
+        "ref_act_t": ref_act_t,
+        "text_len_i64": text_len_i64,
+        "rows": rows,
+        "heads": heads,
+        "dim": dim,
+        "per_kv": per_kv,
+        "scale": scale,
+        "bm": bm,
+        "bn": bn,
+        "v_max_int": v_max_int,
+        "ref_end_int": ref_end_int,
+        "va_len": int(va_len),
+        "num_q_blks": num_q_blks,
+        "num_k_blks": num_k_blks,
+        "device": device,
+        "has_spark": spark_step_tau is not None,
+    }
+
     if spark_step_tau is None:
         v8_bytes = groups * num_k_blks * dim * bn
         if v8_work_buf is not None and v8_work_buf.numel() * v8_work_buf.element_size() >= v8_bytes:
@@ -2649,42 +2750,8 @@ def attention_with_sinks_prequant_qk(
                 BN=bn,
                 num_warps=4,
             )
-            _sage_fp8_prequant_sinks_kernel[(num_q_blks, heads)](
-                q8,
-                k8,
-                v8_t,
-                q_scale_c,
-                k_scale_c,
-                v_scale,
-                k_mean_c,
-                sv,
-                dst,
-                v_act_t,
-                ref_act_t,
-                text_len_i64,
-                sv,
-                rows,
-                v_max_int,
-                ref_end_int,
-                int(va_len),
-                num_q_blks,
-                num_k_blks,
-                q8.stride(0),
-                q8.stride(1),
-                k8.stride(0),
-                k8.stride(1),
-                dst.stride(1),
-                dst.stride(0),
-                SM_SCALE=scale,
-                PER_KV=per_kv,
-                D=dim,
-                BM=bm,
-                BN=bn,
-                HAS_SPARK=False,
-                num_warps=8,
-                num_stages=3,
-            )
-        return dst
+        base_state["v8_t"] = v8_t
+        return base_state
 
     # Runtime-switchable Spark-Attn-Adaptive + exact-dense dual path carved inside `v8_work_buf`.
     tau_t = spark_step_tau.reshape(1).to(torch.float32)
@@ -2774,7 +2841,6 @@ def attention_with_sinks_prequant_qk(
     ) = views
 
     with torch.cuda.device(device):
-        # Stage 1: Spark key-grouped ordering (early-outs in ~2 us when tau <= 0).
         _spark_sample_qk_kernel[(triton.cdiv(n_qsamp, 64), groups)](
             q8,
             k8,
@@ -2838,7 +2904,6 @@ def attention_with_sinks_prequant_qk(
             BN=bn,
             num_warps=4,
         )
-        # 4-level hierarchical local Morton-PCA passes (0 -> 4 -> 8): max 3 sorts even at S = 460,800!
         ord_cur, ord_nxt = ord_a, ord_b
         for lvl in range(0, tree_levels, 4):
             _spark_morton_pca_score_kernel[(1 << lvl, groups)](
@@ -2868,7 +2933,6 @@ def attention_with_sinks_prequant_qk(
             del perm
             ord_cur, ord_nxt = ord_nxt, ord_cur
 
-        # Stage 2: Fused raster V (dense/tail) + grouped KV reorder & centroids + per-head anchor summary.
         _spark_reorder_kv_centroids_kernel[(num_k_blks, groups)](
             k8,
             k_scale_c,
@@ -2944,8 +3008,6 @@ def attention_with_sinks_prequant_qk(
             BN=bn,
             num_warps=4,
         )
-
-        # Stage 3: Sol-Attn adaptive tau routing.
         _spark_route_kernel[(triton.cdiv(num_q_blks, 32), heads)](
             q_cen,
             k_cen,
@@ -2969,8 +3031,78 @@ def attention_with_sinks_prequant_qk(
             num_stages=2,
         )
 
-        # Stage 4: Exact dense (when tau <= 0) OR Spark-Attn-Adaptive (when tau > 0) — mutually exclusive!
-        _sage_fp8_prequant_sinks_kernel[(num_q_blks, heads)](
+    base_state.update(
+        {
+            "v8_t": v8_t,
+            "k8_ord": k8_ord,
+            "ord_cur": ord_cur,
+            "k_scale_ord": k_scale_ord,
+            "sum_k8": sum_k8,
+            "sum_v8_t": sum_v8_t,
+            "sum_kscale": sum_kscale,
+            "sum_bias": sum_bias,
+            "blk_cnt": blk_cnt,
+            "unrouted_bits": unrouted_bits,
+            "blk_idx": blk_idx,
+            "tau_t": tau_t,
+            "num_sum_tiles": num_sum_tiles,
+            "sum_pad": sum_pad,
+            "bits_words": bits_words,
+            "_raw": raw,
+        }
+    )
+    return base_state
+
+
+def launch_attention_wave_prequant(
+    state: dict[str, object],
+    *,
+    head_offset: int,
+    num_heads: int,
+    out: torch.Tensor,
+    out_fp8_packed: bool = False,
+) -> torch.Tensor:
+    """Launch one wave of `[head_offset : head_offset + num_heads)` dense/Spark attention into `out`."""
+    q8: torch.Tensor = state["q8"]  # type: ignore[assignment]
+    k8: torch.Tensor = state["k8"]  # type: ignore[assignment]
+    v8_t: torch.Tensor = state["v8_t"]  # type: ignore[assignment]
+    q_scale_c: torch.Tensor = state["q_scale_c"]  # type: ignore[assignment]
+    k_scale_c: torch.Tensor = state["k_scale_c"]  # type: ignore[assignment]
+    v_scale: torch.Tensor = state["v_scale"]  # type: ignore[assignment]
+    k_mean_c: torch.Tensor = state["k_mean_c"]  # type: ignore[assignment]
+    sv: torch.Tensor = state["sv"]  # type: ignore[assignment]
+    v_act_t: torch.Tensor = state["v_act_t"]  # type: ignore[assignment]
+    ref_act_t: torch.Tensor = state["ref_act_t"]  # type: ignore[assignment]
+    text_len_i64: torch.Tensor = state["text_len_i64"]  # type: ignore[assignment]
+    rows: int = state["rows"]  # type: ignore[assignment]
+    dim: int = state["dim"]  # type: ignore[assignment]
+    per_kv: int = state["per_kv"]  # type: ignore[assignment]
+    scale: float = state["scale"]  # type: ignore[assignment]
+    bm: int = state["bm"]  # type: ignore[assignment]
+    bn: int = state["bn"]  # type: ignore[assignment]
+    v_max_int: int = state["v_max_int"]  # type: ignore[assignment]
+    ref_end_int: int = state["ref_end_int"]  # type: ignore[assignment]
+    va_len: int = state["va_len"]  # type: ignore[assignment]
+    num_q_blks: int = state["num_q_blks"]  # type: ignore[assignment]
+    num_k_blks: int = state["num_k_blks"]  # type: ignore[assignment]
+    device: torch.device = state["device"]  # type: ignore[assignment]
+    has_spark: bool = state["has_spark"]  # type: ignore[assignment]
+
+    if out_fp8_packed:
+        packed_bf16 = int(out.shape[-1])
+        assert out.shape == (num_heads, rows, packed_bf16) and packed_bf16 * 2 >= dim + 4
+        out_ptr = out.view(torch.uint8)
+        stride_os = out_ptr.stride(1)
+        stride_oh = out_ptr.stride(0)
+    else:
+        out_ptr = out.view(num_heads, rows, dim)
+        stride_os = out_ptr.stride(1)
+        stride_oh = out_ptr.stride(0)
+
+    tau_t: torch.Tensor = state["tau_t"] if has_spark else sv  # type: ignore[assignment]
+
+    with torch.cuda.device(device):
+        _sage_fp8_prequant_sinks_kernel[(num_q_blks, num_heads)](
             q8,
             k8,
             v8_t,
@@ -2979,80 +3111,179 @@ def attention_with_sinks_prequant_qk(
             v_scale,
             k_mean_c,
             sv,
-            dst,
+            out_ptr,
             v_act_t,
             ref_act_t,
             text_len_i64,
             tau_t,
+            int(head_offset),
             rows,
             v_max_int,
             ref_end_int,
-            int(va_len),
+            va_len,
             num_q_blks,
             num_k_blks,
             q8.stride(0),
             q8.stride(1),
             k8.stride(0),
             k8.stride(1),
-            dst.stride(1),
-            dst.stride(0),
+            stride_os,
+            stride_oh,
             SM_SCALE=scale,
             PER_KV=per_kv,
             D=dim,
             BM=bm,
             BN=bn,
-            HAS_SPARK=True,
+            HAS_SPARK=has_spark,
+            OUT_FP8_PACKED=out_fp8_packed,
             num_warps=8,
             num_stages=3,
         )
-        _sage_fp8_spark_sinks_kernel[(num_q_blks, heads)](
-            q8,
-            k8,
-            k8_ord,
-            v8_t,
-            q_scale_c,
-            k_scale_c,
-            k_scale_ord,
-            v_scale,
-            k_mean_c,
-            sv,
-            ord_cur,
-            blk_idx,
-            blk_cnt,
-            unrouted_bits,
-            sum_k8,
-            sum_kscale,
-            sum_bias,
-            sum_v8_t,
-            dst,
-            v_act_t,
-            ref_act_t,
-            text_len_i64,
-            tau_t,
-            rows,
-            v_max_int,
-            ref_end_int,
-            int(va_len),
-            num_q_blks,
-            num_k_blks,
-            num_sum_tiles,
-            sum_pad,
-            bits_words,
-            q8.stride(0),
-            q8.stride(1),
-            k8.stride(0),
-            k8.stride(1),
-            dst.stride(1),
-            dst.stride(0),
-            SM_SCALE=scale,
-            PER_KV=per_kv,
-            D=dim,
-            BM=bm,
-            BN=bn,
-            num_warps=8,
-            num_stages=3,
-        )
-    return dst
+        if has_spark:
+            _sage_fp8_spark_vid_kernel[(num_q_blks, num_heads)](
+                q8,
+                k8,
+                state["k8_ord"],
+                v8_t,
+                q_scale_c,
+                k_scale_c,
+                state["k_scale_ord"],
+                v_scale,
+                k_mean_c,
+                sv,
+                state["ord_cur"],
+                state["blk_idx"],
+                state["blk_cnt"],
+                state["unrouted_bits"],
+                state["sum_k8"],
+                state["sum_kscale"],
+                state["sum_bias"],
+                state["sum_v8_t"],
+                out_ptr,
+                v_act_t,
+                ref_act_t,
+                text_len_i64,
+                tau_t,
+                int(head_offset),
+                rows,
+                v_max_int,
+                ref_end_int,
+                va_len,
+                num_q_blks,
+                num_k_blks,
+                state["num_sum_tiles"],
+                state["sum_pad"],
+                state["bits_words"],
+                q8.stride(0),
+                q8.stride(1),
+                k8.stride(0),
+                k8.stride(1),
+                stride_os,
+                stride_oh,
+                SM_SCALE=scale,
+                PER_KV=per_kv,
+                D=dim,
+                BM=bm,
+                BN=bn,
+                OUT_FP8_PACKED=out_fp8_packed,
+                num_warps=8,
+                num_stages=3,
+            )
+            _sage_fp8_spark_tail_kernel[(num_q_blks, num_heads)](
+                q8,
+                k8,
+                state["k8_ord"],
+                v8_t,
+                q_scale_c,
+                k_scale_c,
+                state["k_scale_ord"],
+                v_scale,
+                k_mean_c,
+                sv,
+                out_ptr,
+                v_act_t,
+                ref_act_t,
+                text_len_i64,
+                tau_t,
+                int(head_offset),
+                rows,
+                v_max_int,
+                ref_end_int,
+                va_len,
+                num_q_blks,
+                num_k_blks,
+                q8.stride(0),
+                q8.stride(1),
+                k8.stride(0),
+                k8.stride(1),
+                stride_os,
+                stride_oh,
+                SM_SCALE=scale,
+                PER_KV=per_kv,
+                D=dim,
+                BM=bm,
+                BN=bn,
+                OUT_FP8_PACKED=out_fp8_packed,
+                num_warps=8,
+                num_stages=3,
+            )
+    return out
+
+
+def attention_with_sinks_prequant_qk(
+    q8: torch.Tensor,
+    k8: torch.Tensor,
+    v_head: torch.Tensor,
+    q_scale: torch.Tensor,
+    k_scale: torch.Tensor,
+    k_mean: torch.Tensor,
+    sinks: torch.Tensor,
+    va_len: int,
+    max_text_len: int,
+    text_length: torch.Tensor,
+    *,
+    v_min: int | None = None,
+    v_max: int | None = None,
+    v_active: torch.Tensor | None = None,
+    ref_max: int = 0,
+    ref_active: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    v8_work_buf: torch.Tensor | None = None,
+    spark_step_tau: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """SM120 SageFP8 GQA FlashAttention consuming pre-quantized head-first FP8 `q8 [H, S, D]` and `k8 [G, S, D]`."""
+    heads, rows, dim = q8.shape
+    dst = (
+        out.view(heads, rows, dim)
+        if out is not None
+        else torch.empty((heads, rows, dim), dtype=torch.bfloat16, device=q8.device)
+    )
+    state = prepare_attention_prequant_qk(
+        q8,
+        k8,
+        v_head,
+        q_scale,
+        k_scale,
+        k_mean,
+        sinks,
+        va_len,
+        max_text_len,
+        text_length,
+        v_min=v_min,
+        v_max=v_max,
+        v_active=v_active,
+        ref_max=ref_max,
+        ref_active=ref_active,
+        v8_work_buf=v8_work_buf,
+        spark_step_tau=spark_step_tau,
+    )
+    return launch_attention_wave_prequant(
+        state,
+        head_offset=0,
+        num_heads=heads,
+        out=dst,
+        out_fp8_packed=False,
+    )
 
 
 def attention_with_sinks_graph_safe(

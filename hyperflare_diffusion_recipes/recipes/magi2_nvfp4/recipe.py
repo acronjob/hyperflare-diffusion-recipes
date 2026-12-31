@@ -38,9 +38,10 @@ SUPPORTED_MAGI2_FPS: tuple[float, ...] = (12.5, 25.0)
 DEFAULT_STEPS = 16
 DEFAULT_MAX_TEXT_TOKENS = 16384
 MAX_TEXT_TOKENS = 16384
-# Fast Tier-0 per-bucket denoise graphs accept up to 4,096 extracted prompt tokens (~3,000 words)
-# strictly on Rank 3; prompts > 4,096 tokens automatically route to Universal Tier 1 / Tier 2 (16,384).
-TIER0_MAX_TEXT_TOKENS = 4096
+# Compact Tier-0 per-bucket T2V/I2V denoise graphs accept up to 512 extracted prompt tokens
+# with zero reference padding (`ref_max = 0`), eliminating dead padding on T2V/I2V; requests with
+# references or > 512 prompt tokens route automatically to Universal Tier 0.5 (65k) / Tier 1 (196k) / Tier 2 (460k).
+TIER0_MAX_TEXT_TOKENS = 512
 # Full multimodal Qwen3.5-27B input budget (up to MAGI-2's upstream MAX_PROMPT_TOKENS = 16,384).
 MAX_INPUT_TEXT_TOKENS = 16384
 ENCODE_TEXT_BUCKETS: tuple[int, ...] = (256, 512, 1024, 2048, 4096, 8192, 16384)
@@ -78,23 +79,29 @@ REF_VIDEO_MIN_PIXELS = 65536
 REF_VIDEO_MAX_PIXELS = 896 * 512
 # Maximum clean reference image/video VAE latent tokens appended to DiT sequence:
 # 344,064 tokens = full 60s @ 12.5 fps x 896x512 (192 x 56 x 32).
-# Denoise graphs use 16 fast Tier-0 per-bucket graphs (`ref_max = 8,192`) plus 4 universal
-# FPS-shared long-reference graphs (saving ~8 GiB/GPU of CUDA graph-node metadata!):
-# - Tier 0 (`profile = bucket_tokens`): up to 8,192 ref tokens & 4,096 prompt tokens (T2V, images, short refs)
+# Denoise graphs use 16 compact Tier-0 per-bucket T2V/I2V graphs (`ref_max = 0, max_text = 512`)
+# plus 6 universal FPS-shared multimodal/long-prompt graphs:
+# - Tier 0 (`profile = bucket_tokens`): zero ref padding, up to 512 prompt tokens (fastest T2V & I2V first_frame)
+# - Tier 0.5 (`profile = 500_025 / 500_012`): universal 65,536-token graph (`v_active + ref <= 60,672`, 4k text)
 # - Tier 1 (`profile = 1_000_025 / 1_000_012`): universal 196,608-token graph (`v_active + ref <= 179,456`, 16k text)
 # - Tier 2 (`profile = 2_000_025 / 2_000_012`): universal 460,800-token graph (`v_active + ref <= 443,648`, 60s + 16k text)
 MAX_REF_LATENT_TOKENS = 344_064
 TOTAL_DIT_TOKEN_CAP = 460_800
 UNIVERSAL_AUDIO_MAX = 656
+UNIVERSAL_TIER0P5_TOTAL_ROWS = 65_536
+UNIVERSAL_TIER0P5_MAX_TEXT = 4_096
+UNIVERSAL_TIER0P5_V_REF_END = 60_672
 UNIVERSAL_TIER1_TOTAL_ROWS = 196_608
 UNIVERSAL_TIER1_V_REF_END = 179_456
 UNIVERSAL_TIER2_TOTAL_ROWS = 460_800
 UNIVERSAL_TIER2_V_REF_END = 443_648
+UNIVERSAL_TIER0P5_PROFILE_25FPS = 500_025
+UNIVERSAL_TIER0P5_PROFILE_12P5FPS = 500_012
 UNIVERSAL_TIER1_PROFILE_25FPS = 1_000_025
 UNIVERSAL_TIER1_PROFILE_12P5FPS = 1_000_012
 UNIVERSAL_TIER2_PROFILE_25FPS = 2_000_025
 UNIVERSAL_TIER2_PROFILE_12P5FPS = 2_000_012
-REF_TIER_BASE = 8_192
+REF_TIER_BASE = 0
 REF_TIER_MED = 65_536
 REF_TIER_PROFILE_STRIDE = 1_000_000
 MAX_REF_ITEMS = 256

@@ -36,12 +36,14 @@ from .kernels import (
     expand_magi2_ref_rope_coords,
     fp8_scaled_mm,
     fused_moe_router_topk8,
+    launch_attention_wave_prequant,
     mhc_add_post_4_inplace,
     mhc_post_4,
     mhc_post_4_inplace,
     mhc_pre_mix_4,
     mhc_pre_proj_fused,
     nvfp4_grouped_mm,
+    prepare_attention_prequant_qk,
     qk_norm_rope_into,
     quant_bf16_to_fp8_rowwise,
     quant_k_smooth_fp8_local_for_a2a,
@@ -55,6 +57,19 @@ from .kernels import (
     unpack_nvfp4,
     unpack_nvfp4_to_fp8_rowwise,
 )
+from .kernels_roofline import (
+    attn_sigmoid_gate_bf16_to_nvfp4,
+    attn_sigmoid_gate_fp8_packed_2wave_to_nvfp4,
+    dequant_fp8_packed_to_bf16,
+    mhc_post_4_add2_inplace,
+    mhc_pre_mix_rmsnorm_nvfp4_triton,
+    moe_fp8_packed_4wave_to_nvfp4,
+    nvfp4_linear_b12x,
+    quant_bf16_to_fp8_packed,
+    quant_bf16_to_nvfp4_swizzled,
+    swiglu7_nvfp4_triton,
+)
+from .moe_sm120_gated import install_sm120_gated_moe_n2048
 from .recipe import (
     AUDIO_LATENT_CHANNELS,
     VAE_STRIDE_T,
@@ -185,6 +200,9 @@ class Magi2CommTP4:
             # BF16 Attention output head_to_seq: [16, total_rows, 128] -> [ws, chunk, 16, 128] BF16
             q_chunks = self._a2a_chunks(local_rows, (NUM_HEADS_Q // ws) * HEAD_DIM, 2)
             add_plan("a2a", (ws, local_rows // q_chunks, NUM_HEADS_Q // ws, HEAD_DIM), torch.bfloat16)
+            # 2-wave FP8-packed Attention output head_to_seq: [8, total_rows, 66] -> [ws, chunk, 8, 66] BF16 (1.94x less traffic + 50% overlapped!)
+            aw_chunks = self._a2a_chunks(local_rows, (NUM_HEADS_Q // (2 * ws)) * 66, 2)
+            add_plan("a2a", (ws, local_rows // aw_chunks, NUM_HEADS_Q // (2 * ws), 66), torch.bfloat16)
             # Pre-quantized FP8 Q seq_to_head packed as BF16: [local_rows, 64, 64] -> [ws, chunk, 16, 64] BF16 (50% traffic!)
             q8_chunks = self._a2a_chunks(local_rows, (NUM_HEADS_Q // ws) * (HEAD_DIM // 2), 2)
             add_plan("a2a", (ws, local_rows // q8_chunks, NUM_HEADS_Q // ws, HEAD_DIM // 2), torch.bfloat16)
@@ -195,10 +213,16 @@ class Magi2CommTP4:
             # Combined Q/K block-128 FP8 scales all_gather: [local_rows // 128, 72] FP32
             if local_rows % 128 == 0:
                 add_plan("ag", (ws, local_rows // 128, NUM_HEADS_Q + NUM_HEADS_KV), torch.float32)
-            # MoE heads: [local_rows, 16, 512] -> [ws, chunk, 4, 512] BF16
+            # MoE heads: [local_rows, 16, 512] -> [ws, chunk, 4, 512] BF16 (fallback)
             moe_d = MOE_SPLIT_MERGE_INTERMEDIATE // MOE_NUM_HEADS
             moe_chunks = self._a2a_chunks(local_rows, (MOE_NUM_HEADS // ws) * moe_d, 2)
             add_plan("a2a", (ws, local_rows // moe_chunks, MOE_NUM_HEADS // ws, moe_d), torch.bfloat16)
+            # FP8-packed MoE split_x seq_to_head: [local_rows, 16, 258] -> [ws, chunk, 4, 258] BF16 (1.98x less traffic, 100% hidden!)
+            ms_chunks = self._a2a_chunks(local_rows, (MOE_NUM_HEADS // ws) * 258, 2)
+            add_plan("a2a", (ws, local_rows // ms_chunks, MOE_NUM_HEADS // ws, 258), torch.bfloat16)
+            # 4-wave per-head FP8-packed MoE head_to_seq: [1, total_rows, 264] -> [ws, chunk, 1, 264] BF16 (1.94x less traffic + 75% hidden!)
+            mo_chunks = self._a2a_chunks(local_rows, 1 * 264, 2)
+            add_plan("a2a", (ws, local_rows // mo_chunks, 1, 264), torch.bfloat16)
             # Post-adapter row all_gather: [local_rows, 64] FP32 -> [ws, local_rows, 64]
             add_plan("ag", (ws, local_rows, AUDIO_LATENT_CHANNELS), torch.float32)
 
@@ -529,6 +553,15 @@ class Magi2RMSNorm(nn.Module):
         return x8, sx
 
 
+def _slice_nvfp4_sa(sa: torch.Tensor, c0: int, c1: int, k: int) -> torch.Tensor:
+    """Zero-copy slice of `F8_128x4` swizzled activation scales for `a4[c0:c1]` (`c0 % 128 == 0`)."""
+    assert c0 % 128 == 0, f"c0={c0} must be divisible by 128 for F8_128x4 scale slicing"
+    tile_elems = (k // 64) * 512
+    t0 = c0 // 128
+    t1 = (c1 + 127) // 128
+    return sa[t0 * tile_elems : t1 * tile_elems]
+
+
 class Magi2GroupedLinear(nn.Module):
     """Bias-free linear (NVFP4 or FP32) over static modality-sorted slices."""
 
@@ -545,6 +578,7 @@ class Magi2GroupedLinear(nn.Module):
         self.out_features = out_features
         self.num_modality = num_modality
         self.nvfp4 = nvfp4 and dtype == torch.bfloat16
+        self.nibble_swapped = False
         if self.nvfp4:
             rows = num_modality * out_features
             self.register_buffer("weight", torch.empty(rows, in_features // 2, dtype=torch.uint8))
@@ -558,8 +592,32 @@ class Magi2GroupedLinear(nn.Module):
             return (self.weight, self.weight_scale)
         return ()
 
+    def nvfp4_params(self, modality: Optional[int] = None, *, act_gs: float = 1.0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(wq_mo, ws, alpha[1])` for native SM120 `nvfp4_linear_b12x`."""
+        alpha = (self.weight_scale_2 * (1.0 / float(act_gs))).reshape(1)
+        if self.num_modality == 1 or modality is None:
+            return self.weight, self.weight_scale, alpha
+        s0 = modality * self.out_features
+        s1 = s0 + self.out_features
+        return self.weight[s0:s1], self.weight_scale[s0:s1], alpha
+
     def forward(self, x: torch.Tensor, sizes: Optional[tuple[int, int, int]] = None) -> torch.Tensor:
         if self.nvfp4:
+            if self.nibble_swapped and x.is_cuda:
+                if self.num_modality == 1:
+                    a4, sa = quant_bf16_to_nvfp4_swizzled(x, gs=1.0)
+                    wq, ws, alpha = self.nvfp4_params(act_gs=1.0)
+                    return nvfp4_linear_b12x(a4, sa, wq, ws, alpha)
+                assert sizes is not None
+                out = x.new_empty(x.shape[0], self.out_features)
+                off = 0
+                for m, n in enumerate(sizes):
+                    if n > 0:
+                        a4, sa = quant_bf16_to_nvfp4_swizzled(x[off : off + n], gs=1.0)
+                        wq, ws, alpha = self.nvfp4_params(m, act_gs=1.0)
+                        nvfp4_linear_b12x(a4, sa, wq, ws, alpha, out=out[off : off + n])
+                        off += n
+                return out
             if self.num_modality == 1:
                 w = unpack_nvfp4(self.weight, self.weight_scale, self.weight_scale_2)
                 return F.linear(x, w)
@@ -633,10 +691,13 @@ class Magi2AttentionTP4(nn.Module):
         mhc_target: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         work_bufs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         spark_step_tau: Optional[torch.Tensor] = None,
+        x4_slices: Optional[list[tuple[int, int, int, torch.Tensor, torch.Tensor]]] = None,
+        act_gs: float = 16.0,
     ) -> Optional[torch.Tensor]:
         x = x_box.pop()
         rows = x.shape[0]
         chunk = 16384
+        use_nvfp4 = self.linear_qkv.nibble_swapped and self.linear_proj.nibble_swapped and x.is_cuda
 
         # 1. Compute sigmoid gate logits `g [rows, H_q]` FP32 directly from BF16 `x` (zero 730 MiB `x.float()` copy).
         g = torch.empty((rows, self.num_heads_q), dtype=torch.float32, device=x.device)
@@ -650,10 +711,9 @@ class Magi2AttentionTP4(nn.Module):
                     bf16_f32_linear_triton(x[off : off + n], wg[m], out=g[off : off + n])
                     off += n
 
-        # 2. Compute Q, K, V with SM120 rowwise FP8 `_scaled_mm` + chunked QK-RMSNorm + RoPE.
-        # When `work_bufs=(buf_a, buf_b)` is supplied, `x` lives in `buf_b` and `q` writes into `buf_a`.
+        # 2. Compute Q, K, V with native SM120 NVFP4 `b12x` (or rowwise FP8 fallback) + chunked QK-RMSNorm + RoPE.
         q = (
-            work_bufs[0].view(rows, self.num_heads_q, self.head_dim)
+            work_bufs[0][: rows * self.q_size].view(rows, self.num_heads_q, self.head_dim)
             if work_bufs is not None
             else torch.empty((rows, self.num_heads_q, self.head_dim), dtype=x.dtype, device=x.device)
         )
@@ -662,20 +722,15 @@ class Magi2AttentionTP4(nn.Module):
         q_w = self.q_norm.weight.float().view(-1, self.head_dim)
         k_w = self.k_norm.weight.float().view(-1, self.head_dim)
 
-        def _qkv_chunk_slice(
-            x_sl: torch.Tensor,
+        def _qkv_post_slice(
+            qkv: torch.Tensor,
             rope_sl: torch.Tensor,
-            w8_qkv: torch.Tensor,
-            sw_qkv: torch.Tensor,
             qw_m: torch.Tensor,
             kw_m: torch.Tensor,
             dst_s: int,
             dst_e: int,
         ) -> None:
             c = dst_e - dst_s
-            x8_c, sx_c = quant_bf16_to_fp8_rowwise(x_sl)
-            qkv = fp8_scaled_mm(x8_c, sx_c, w8_qkv, sw_qkv)
-            del x8_c, sx_c
             qc, kc, vc = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=1)
             qk_norm_rope_into(
                 qc.reshape(c, self.num_heads_q, self.head_dim),
@@ -693,39 +748,91 @@ class Magi2AttentionTP4(nn.Module):
             )
             v[dst_s:dst_e].copy_(vc.reshape(c, self.num_heads_kv, self.head_dim))
 
-        qkv_chunk = 8192
-        if self.linear_qkv.num_modality == 1:
-            w8_qkv, sw_qkv = unpack_nvfp4_to_fp8_rowwise(
-                self.linear_qkv.weight, self.linear_qkv.weight_scale, self.linear_qkv.weight_scale_2
-            )
-            qw0 = q_w[0].view(1, 1, self.head_dim)
-            kw0 = k_w[0].view(1, 1, self.head_dim)
-            for c0 in range(0, rows, qkv_chunk):
-                c1 = min(rows, c0 + qkv_chunk)
-                _qkv_chunk_slice(x[c0:c1], rope[c0:c1], w8_qkv, sw_qkv, qw0, kw0, c0, c1)
-            del w8_qkv, sw_qkv
-        else:
-            step = self.linear_qkv.out_features
-            off = 0
-            for m, n in enumerate(ctx.sizes):
-                if n > 0:
-                    s0, s1 = m * step, (m + 1) * step
-                    w8_qkv, sw_qkv = unpack_nvfp4_to_fp8_rowwise(
-                        self.linear_qkv.weight[s0:s1],
-                        self.linear_qkv.weight_scale[s0:s1],
-                        self.linear_qkv.weight_scale_2,
-                    )
-                    qwm = q_w[m].view(1, 1, self.head_dim)
-                    kwm = k_w[m].view(1, 1, self.head_dim)
+        if use_nvfp4:
+            qkv_chunk = 16384
+            if x4_slices is not None:
+                del x
+                for m, off, n, a4_m, sa_m in x4_slices:
+                    mod_idx = None if self.linear_qkv.num_modality == 1 else m
+                    wq_qkv, ws_qkv, alpha_qkv = self.linear_qkv.nvfp4_params(mod_idx, act_gs=act_gs)
+                    qwm = q_w[0 if self.q_norm.num_modality == 1 else m].view(1, 1, self.head_dim)
+                    kwm = k_w[0 if self.k_norm.num_modality == 1 else m].view(1, 1, self.head_dim)
                     for c0 in range(0, n, qkv_chunk):
-                        i0, i1 = off + c0, off + min(n, c0 + qkv_chunk)
-                        _qkv_chunk_slice(x[i0:i1], rope[i0:i1], w8_qkv, sw_qkv, qwm, kwm, i0, i1)
-                    del w8_qkv, sw_qkv
-                    off += n
-        del x
+                        c1 = min(n, c0 + qkv_chunk)
+                        sa_c = _slice_nvfp4_sa(sa_m, c0, c1, HIDDEN_SIZE)
+                        qkv = nvfp4_linear_b12x(a4_m[c0:c1], sa_c, wq_qkv, ws_qkv, alpha_qkv)
+                        _qkv_post_slice(qkv, rope[off + c0 : off + c1], qwm, kwm, off + c0, off + c1)
+                        del qkv
+                x4_slices.clear()
+            else:
+                if self.linear_qkv.num_modality == 1:
+                    wq_qkv, ws_qkv, alpha_qkv = self.linear_qkv.nvfp4_params(act_gs=act_gs)
+                    qw0 = q_w[0].view(1, 1, self.head_dim)
+                    kw0 = k_w[0].view(1, 1, self.head_dim)
+                    for c0 in range(0, rows, qkv_chunk):
+                        c1 = min(rows, c0 + qkv_chunk)
+                        a4_c, sa_c = quant_bf16_to_nvfp4_swizzled(x[c0:c1], gs=act_gs)
+                        qkv = nvfp4_linear_b12x(a4_c, sa_c, wq_qkv, ws_qkv, alpha_qkv)
+                        del a4_c, sa_c
+                        _qkv_post_slice(qkv, rope[c0:c1], qw0, kw0, c0, c1)
+                        del qkv
+                else:
+                    off = 0
+                    for m, n in enumerate(ctx.sizes):
+                        if n > 0:
+                            wq_qkv, ws_qkv, alpha_qkv = self.linear_qkv.nvfp4_params(m, act_gs=act_gs)
+                            qwm = q_w[m].view(1, 1, self.head_dim)
+                            kwm = k_w[m].view(1, 1, self.head_dim)
+                            for c0 in range(0, n, qkv_chunk):
+                                i0, i1 = off + c0, off + min(n, c0 + qkv_chunk)
+                                a4_c, sa_c = quant_bf16_to_nvfp4_swizzled(x[i0:i1], gs=act_gs)
+                                qkv = nvfp4_linear_b12x(a4_c, sa_c, wq_qkv, ws_qkv, alpha_qkv)
+                                del a4_c, sa_c
+                                _qkv_post_slice(qkv, rope[i0:i1], qwm, kwm, i0, i1)
+                                del qkv
+                            off += n
+                del x
+        else:
+            qkv_chunk = 8192
+            if self.linear_qkv.num_modality == 1:
+                w8_qkv, sw_qkv = unpack_nvfp4_to_fp8_rowwise(
+                    self.linear_qkv.weight, self.linear_qkv.weight_scale, self.linear_qkv.weight_scale_2
+                )
+                qw0 = q_w[0].view(1, 1, self.head_dim)
+                kw0 = k_w[0].view(1, 1, self.head_dim)
+                for c0 in range(0, rows, qkv_chunk):
+                    c1 = min(rows, c0 + qkv_chunk)
+                    x8_c, sx_c = quant_bf16_to_fp8_rowwise(x[c0:c1])
+                    qkv = fp8_scaled_mm(x8_c, sx_c, w8_qkv, sw_qkv)
+                    del x8_c, sx_c
+                    _qkv_post_slice(qkv, rope[c0:c1], qw0, kw0, c0, c1)
+                    del qkv
+                del w8_qkv, sw_qkv
+            else:
+                step = self.linear_qkv.out_features
+                off = 0
+                for m, n in enumerate(ctx.sizes):
+                    if n > 0:
+                        s0, s1 = m * step, (m + 1) * step
+                        w8_qkv, sw_qkv = unpack_nvfp4_to_fp8_rowwise(
+                            self.linear_qkv.weight[s0:s1],
+                            self.linear_qkv.weight_scale[s0:s1],
+                            self.linear_qkv.weight_scale_2,
+                        )
+                        qwm = q_w[m].view(1, 1, self.head_dim)
+                        kwm = k_w[m].view(1, 1, self.head_dim)
+                        for c0 in range(0, n, qkv_chunk):
+                            i0, i1 = off + c0, off + min(n, c0 + qkv_chunk)
+                            x8_c, sx_c = quant_bf16_to_fp8_rowwise(x[i0:i1])
+                            qkv = fp8_scaled_mm(x8_c, sx_c, w8_qkv, sw_qkv)
+                            del x8_c, sx_c
+                            _qkv_post_slice(qkv, rope[i0:i1], qwm, kwm, i0, i1)
+                            del qkv
+                        del w8_qkv, sw_qkv
+                        off += n
+            del x
 
-        # 3. Pre-DMA FP8 Q & K quantization + overlapped PCIe DMA all-to-all (50% less Q traffic,
-        #    25% less KV traffic, zero HBM QShift, zero FP32 k_mean copy) + SM120 SageFP8 sink-attention.
+        # 3. Pre-DMA FP8 Q & K quantization + overlapped PCIe DMA all-to-all + 2-wave FP8-packed SM120 SageFP8/Spark.
         ws = self.world_size
         local_kv = self.num_heads_kv // ws
         hs0 = self.rank * self.local_q
@@ -737,9 +844,19 @@ class Magi2AttentionTP4(nn.Module):
             and _plan_key("ar", (self.num_heads_kv, self.head_dim), torch.float32) in comm.plans
             and _plan_key("ag", (ws, rows // 128, self.num_heads_q + self.num_heads_kv), torch.float32) in comm.plans
         )
+        aw_chunks = comm._a2a_chunks(rows, (self.local_q // 2) * 66, 2) if use_prequant_fp8 else 1
+        use_2wave_fp8_out = (
+            use_prequant_fp8
+            and use_nvfp4
+            and self.local_q == 16
+            and _plan_key("a2a", (ws, rows // aw_chunks, 8, 66), torch.bfloat16) in comm.plans
+        )
+        seq_w0: Optional[torch.Tensor] = None
+        seq_w1: Optional[torch.Tensor] = None
+        out: Optional[torch.Tensor] = None
+
         if use_prequant_fp8:
             assert work_bufs is not None
-            # Global K-mean over guaranteed-active video prefix (zero FP32 copy + 4 KiB all-reduce).
             if ctx.v_min > 0:
                 prefix_for_mean = min(int(ctx.v_min), int(ctx.total_rows))
             else:
@@ -754,7 +871,6 @@ class Magi2AttentionTP4(nn.Module):
             k_mean_local = k_mean_all[kv0 : kv0 + local_kv].contiguous()  # [2, 128] FP32
             del k_sum_local
 
-            # Split `work_bufs[1]` into two disjoint halves: half0 holds local FP8 Q, half1 holds head-major FP8 Q.
             half_elems = rows * (self.q_size // 2)
             q8_local_dst = (
                 work_bufs[1][:half_elems]
@@ -765,7 +881,6 @@ class Magi2AttentionTP4(nn.Module):
             q8_local, q_scale_local = quant_q_fp8_local_for_a2a(q, out_q8=q8_local_dst)
             del q  # `work_bufs[0]` is now 100% free!
 
-            # Launch FP8 Q `seq_to_head` on `comm_stream` concurrently with K quantization & KV/scale packing on `main_stream`.
             q8_send_bf16 = q8_local.view(torch.bfloat16).view(rows, self.num_heads_q, self.head_dim // 2)
             if comm.comm_stream is not None and comm._ev_a is not None and comm._ev_b is not None:
                 main_stream = torch.cuda.current_stream(k.device)
@@ -779,7 +894,7 @@ class Magi2AttentionTP4(nn.Module):
                 kv_pack = work_bufs[0][:kv_pack_elems].view(rows, self.num_heads_kv, self.head_dim // 2 + self.head_dim)
                 kv_pack[:, :, : self.head_dim // 2].copy_(k8_local.view(torch.bfloat16))
                 kv_pack[:, :, self.head_dim // 2 :].copy_(v)
-                qk_scales_local = torch.cat((q_scale_local, k_scale_local), dim=-1).contiguous()  # [rows//128, 72] FP32
+                qk_scales_local = torch.cat((q_scale_local, k_scale_local), dim=-1).contiguous()
                 del k, v, k8_local, q_scale_local, k_scale_local, k_mean_all
                 main_stream.wait_event(comm._ev_b)
             else:
@@ -791,7 +906,7 @@ class Magi2AttentionTP4(nn.Module):
                 kv_pack[:, :, self.head_dim // 2 :].copy_(v)
                 qk_scales_local = torch.cat((q_scale_local, k_scale_local), dim=-1).contiguous()
                 del k, v, k8_local, q_scale_local, k_scale_local, k_mean_all
-            del q8_local, q8_send_bf16  # `work_bufs[1][:half_elems]` is now free for `v8_t`!
+            del q8_local, q8_send_bf16  # `work_bufs[1][:half_elems]` is now free for `v8_t` / Spark workspace!
 
             kv_head = comm.seq_to_head(kv_pack, head_first=True)  # [2, total_rows, 192] BF16
             del kv_pack
@@ -802,34 +917,78 @@ class Magi2AttentionTP4(nn.Module):
             del scales_all
 
             q8_h = q8_head_bf16.view(torch.float8_e4m3fn).view(self.local_q, ctx.total_rows, self.head_dim)
-            k8_h = kv_head.view(torch.float8_e4m3fn)[:, :, : self.head_dim]  # strided view, zero copy!
-            v_h = kv_head[:, :, self.head_dim // 2 :]  # [2, total_rows, 128] BF16 strided view, zero copy!
-            attn_out = attention_with_sinks_prequant_qk(
-                q8_h,
-                k8_h,
-                v_h,
-                q_scale_h,
-                k_scale_h,
-                k_mean_local,
-                sinks,
-                va_len=ctx.va_len,
-                max_text_len=ctx.max_text_len,
-                text_length=text_length,
-                v_min=ctx.v_min if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
-                v_max=ctx.v_max if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
-                v_active=v_active,
-                ref_max=ctx.ref_max,
-                ref_active=ref_active,
-                out=work_bufs[0],
-                v8_work_buf=work_bufs[1][:half_elems],
-                spark_step_tau=spark_step_tau,
-            )
-            del q8_h, k8_h, v_h, kv_head, q8_head_bf16, q_scale_h, k_scale_h, k_mean_local
-            out = comm.head_to_seq(attn_out, out=work_bufs[1], head_first=True)
-            del attn_out
+            k8_h = kv_head.view(torch.float8_e4m3fn)[:, :, : self.head_dim]
+            v_h = kv_head[:, :, self.head_dim // 2 :]
+
+            if use_2wave_fp8_out:
+                attn_state = prepare_attention_prequant_qk(
+                    q8_h,
+                    k8_h,
+                    v_h,
+                    q_scale_h,
+                    k_scale_h,
+                    k_mean_local,
+                    sinks,
+                    va_len=ctx.va_len,
+                    max_text_len=ctx.max_text_len,
+                    text_length=text_length,
+                    v_min=ctx.v_min if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
+                    v_max=ctx.v_max if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
+                    v_active=v_active,
+                    ref_max=ctx.ref_max,
+                    ref_active=ref_active,
+                    v8_work_buf=work_bufs[1][:half_elems],
+                    spark_step_tau=spark_step_tau,
+                )
+                # 2-wave FP8-packed attention overlapping Wave 0 DMA (`comm_stream`) with Wave 1 compute (`main_stream`).
+                wave_elems = 8 * ctx.total_rows * 66  # = rows * 2112 BF16 (25.8% of work_bufs[0])
+                attn_w0 = work_bufs[0][0:wave_elems].view(8, ctx.total_rows, 66)
+                attn_w1 = work_bufs[0][wave_elems : 2 * wave_elems].view(8, ctx.total_rows, 66)
+                seq_w0_dst = work_bufs[0][2 * wave_elems : 3 * wave_elems]
+                launch_attention_wave_prequant(attn_state, head_offset=0, num_heads=8, out=attn_w0, out_fp8_packed=True)
+                if comm.comm_stream is not None and comm._ev_a is not None and comm._ev_b is not None:
+                    main_stream = torch.cuda.current_stream(q8_h.device)
+                    comm._ev_a.record(main_stream)
+                    with torch.cuda.stream(comm.comm_stream):
+                        comm.comm_stream.wait_event(comm._ev_a)
+                        seq_w0 = comm.head_to_seq(attn_w0, out=seq_w0_dst, head_first=True)
+                        comm._ev_b.record(comm.comm_stream)
+                    launch_attention_wave_prequant(attn_state, head_offset=8, num_heads=8, out=attn_w1, out_fp8_packed=True)
+                    main_stream.wait_event(comm._ev_b)
+                else:
+                    seq_w0 = comm.head_to_seq(attn_w0, out=seq_w0_dst, head_first=True)
+                    launch_attention_wave_prequant(attn_state, head_offset=8, num_heads=8, out=attn_w1, out_fp8_packed=True)
+                del attn_state, attn_w0, q8_h, k8_h, v_h, kv_head, q8_head_bf16, q_scale_h, k_scale_h, k_mean_local
+                # `work_bufs[1]` is now 100% free!
+                seq_w1 = comm.head_to_seq(attn_w1, out=work_bufs[1][:wave_elems], head_first=True)
+                del attn_w1
+            else:
+                attn_out = attention_with_sinks_prequant_qk(
+                    q8_h,
+                    k8_h,
+                    v_h,
+                    q_scale_h,
+                    k_scale_h,
+                    k_mean_local,
+                    sinks,
+                    va_len=ctx.va_len,
+                    max_text_len=ctx.max_text_len,
+                    text_length=text_length,
+                    v_min=ctx.v_min if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
+                    v_max=ctx.v_max if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
+                    v_active=v_active,
+                    ref_max=ctx.ref_max,
+                    ref_active=ref_active,
+                    out=work_bufs[0][: rows * self.q_size],
+                    v8_work_buf=work_bufs[1][:half_elems],
+                    spark_step_tau=spark_step_tau,
+                )
+                del q8_h, k8_h, v_h, kv_head, q8_head_bf16, q_scale_h, k_scale_h, k_mean_local
+                out = comm.head_to_seq(attn_out, out=work_bufs[1][: rows * self.q_size], head_first=True)
+                del attn_out
         else:
-            q_dst = None if work_bufs is None else work_bufs[1]
-            out_dst = None if work_bufs is None else work_bufs[0]
+            q_dst = None if work_bufs is None else work_bufs[1][: rows * self.q_size]
+            out_dst = None if work_bufs is None else work_bufs[0][: rows * self.q_size]
             q = comm.seq_to_head(q, out=q_dst)
             kv_pack = torch.cat(
                 (k.view(rows, ws, local_kv, self.head_dim), v.view(rows, ws, local_kv, self.head_dim)), dim=2
@@ -860,41 +1019,70 @@ class Magi2AttentionTP4(nn.Module):
             out = comm.head_to_seq(q, out=out_dst)
             del q
 
-        # 4. Fused sigmoid-gate -> FP8 + SM120 FP8 output projection directly into mHC residual stream.
-        proj_out = None if mhc_target is not None else torch.empty((rows, HIDDEN_SIZE), dtype=out.dtype, device=out.device)
+        # 4. Fused sigmoid-gate -> NVFP4 (or FP8 fallback) + SM120 output projection directly into mHC residual stream.
+        proj_out = None if mhc_target is not None else torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=g.device)
 
-        def _emit_proj(i0: int, i1: int, w8_proj: torch.Tensor, sw_proj: torch.Tensor) -> None:
-            g8, sg = attn_sigmoid_gate_fp8_triton(out[i0:i1], g[i0:i1])
-            if mhc_target is not None:
-                s_t, hp_t, hr_t = mhc_target
-                mhc_post_4_inplace(s_t[i0:i1], fp8_scaled_mm(g8, sg, w8_proj, sw_proj), hp_t[i0:i1], hr_t[i0:i1])
+        if use_nvfp4:
+            def _emit_proj_nvfp4(i0: int, i1: int, wq_p: torch.Tensor, ws_p: torch.Tensor, alpha_p: torch.Tensor) -> None:
+                if seq_w0 is not None and seq_w1 is not None:
+                    g4, sg = attn_sigmoid_gate_fp8_packed_2wave_to_nvfp4(seq_w0[i0:i1], seq_w1[i0:i1], g[i0:i1], gs=8.0)
+                else:
+                    assert out is not None
+                    g4, sg = attn_sigmoid_gate_bf16_to_nvfp4(out[i0:i1], g[i0:i1], gs=8.0)
+                if mhc_target is not None:
+                    s_t, hp_t, hr_t = mhc_target
+                    mhc_post_4_inplace(s_t[i0:i1], nvfp4_linear_b12x(g4, sg, wq_p, ws_p, alpha_p), hp_t[i0:i1], hr_t[i0:i1])
+                else:
+                    assert proj_out is not None
+                    nvfp4_linear_b12x(g4, sg, wq_p, ws_p, alpha_p, out=proj_out[i0:i1])
+                del g4, sg
+
+            if self.linear_proj.num_modality == 1:
+                wq_p, ws_p, alpha_p = self.linear_proj.nvfp4_params(act_gs=8.0)
+                for c0 in range(0, rows, chunk):
+                    _emit_proj_nvfp4(c0, min(rows, c0 + chunk), wq_p, ws_p, alpha_p)
             else:
-                assert proj_out is not None
-                fp8_scaled_mm(g8, sg, w8_proj, sw_proj, out=proj_out[i0:i1])
-
-        if self.linear_proj.num_modality == 1:
-            w8_proj, sw_proj = unpack_nvfp4_to_fp8_rowwise(
-                self.linear_proj.weight, self.linear_proj.weight_scale, self.linear_proj.weight_scale_2
-            )
-            for c0 in range(0, rows, chunk):
-                _emit_proj(c0, min(rows, c0 + chunk), w8_proj, sw_proj)
-            del w8_proj, sw_proj
+                off = 0
+                for m, n in enumerate(ctx.sizes):
+                    if n > 0:
+                        wq_p, ws_p, alpha_p = self.linear_proj.nvfp4_params(m, act_gs=8.0)
+                        for c0 in range(0, n, chunk):
+                            _emit_proj_nvfp4(off + c0, off + min(n, c0 + chunk), wq_p, ws_p, alpha_p)
+                        off += n
         else:
-            step = self.linear_proj.out_features
-            off = 0
-            for m, n in enumerate(ctx.sizes):
-                if n > 0:
-                    s0, s1 = m * step, (m + 1) * step
-                    w8_proj, sw_proj = unpack_nvfp4_to_fp8_rowwise(
-                        self.linear_proj.weight[s0:s1],
-                        self.linear_proj.weight_scale[s0:s1],
-                        self.linear_proj.weight_scale_2,
-                    )
-                    for c0 in range(0, n, chunk):
-                        _emit_proj(off + c0, off + min(n, c0 + chunk), w8_proj, sw_proj)
-                    del w8_proj, sw_proj
-                    off += n
-        del out, g
+            assert out is not None
+            def _emit_proj(i0: int, i1: int, w8_proj: torch.Tensor, sw_proj: torch.Tensor) -> None:
+                g8, sg = attn_sigmoid_gate_fp8_triton(out[i0:i1], g[i0:i1])
+                if mhc_target is not None:
+                    s_t, hp_t, hr_t = mhc_target
+                    mhc_post_4_inplace(s_t[i0:i1], fp8_scaled_mm(g8, sg, w8_proj, sw_proj), hp_t[i0:i1], hr_t[i0:i1])
+                else:
+                    assert proj_out is not None
+                    fp8_scaled_mm(g8, sg, w8_proj, sw_proj, out=proj_out[i0:i1])
+
+            if self.linear_proj.num_modality == 1:
+                w8_proj, sw_proj = unpack_nvfp4_to_fp8_rowwise(
+                    self.linear_proj.weight, self.linear_proj.weight_scale, self.linear_proj.weight_scale_2
+                )
+                for c0 in range(0, rows, chunk):
+                    _emit_proj(c0, min(rows, c0 + chunk), w8_proj, sw_proj)
+                del w8_proj, sw_proj
+            else:
+                step = self.linear_proj.out_features
+                off = 0
+                for m, n in enumerate(ctx.sizes):
+                    if n > 0:
+                        s0, s1 = m * step, (m + 1) * step
+                        w8_proj, sw_proj = unpack_nvfp4_to_fp8_rowwise(
+                            self.linear_proj.weight[s0:s1],
+                            self.linear_proj.weight_scale[s0:s1],
+                            self.linear_proj.weight_scale_2,
+                        )
+                        for c0 in range(0, n, chunk):
+                            _emit_proj(off + c0, off + min(n, c0 + chunk), w8_proj, sw_proj)
+                        del w8_proj, sw_proj
+                        off += n
+        del out, seq_w0, seq_w1, g
         return proj_out
 
     def forward(
@@ -978,6 +1166,40 @@ class Magi2DenseMLP(nn.Module):
                         _emit_mlp(off + c0, off + min(n, c0 + chunk), w8_gu, sw_gu, w8_dn, sw_dn)
                     del w8_gu, sw_gu, w8_dn, sw_dn
                     off += n
+        return out
+
+    def forward_normed_nvfp4(
+        self,
+        x4_slices: list[tuple[int, int, int, torch.Tensor, torch.Tensor]],
+        ctx: StaticRankContext,
+        *,
+        act_gs: float = 16.0,
+        mhc_target: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    ) -> Optional[torch.Tensor]:
+        """Native SM120 NVFP4 DenseMLP (`~1,050 TFLOPS`) consuming pre-quantized per-modality NVFP4 slices."""
+        rows = ctx.local_rows
+        dev = x4_slices[0][3].device if x4_slices else self.gate_up_proj.weight.device
+        out = None if mhc_target is not None else torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev)
+        chunk = 8192
+        for m, off, n, a4_m, sa_m in x4_slices:
+            mod_idx = None if self.gate_up_proj.num_modality == 1 else m
+            wq_gu, ws_gu, alpha_gu = self.gate_up_proj.nvfp4_params(mod_idx, act_gs=act_gs)
+            wq_dn, ws_dn, alpha_dn = self.down_proj.nvfp4_params(mod_idx, act_gs=32.0)
+            for c0 in range(0, n, chunk):
+                c1 = min(n, c0 + chunk)
+                i0, i1 = off + c0, off + c1
+                sa_c = _slice_nvfp4_sa(sa_m, c0, c1, HIDDEN_SIZE)
+                pairs = nvfp4_linear_b12x(a4_m[c0:c1], sa_c, wq_gu, ws_gu, alpha_gu)
+                h4, sh = swiglu7_nvfp4_triton(pairs, gs=32.0)
+                del pairs
+                if mhc_target is not None:
+                    s_t, hp_t, hr_t = mhc_target
+                    mhc_post_4_inplace(s_t[i0:i1], nvfp4_linear_b12x(h4, sh, wq_dn, ws_dn, alpha_dn), hp_t[i0:i1], hr_t[i0:i1])
+                else:
+                    assert out is not None
+                    nvfp4_linear_b12x(h4, sh, wq_dn, ws_dn, alpha_dn, out=out[i0:i1])
+                del h4, sh
+        x4_slices.clear()
         return out
 
     def forward(self, x: torch.Tensor, ctx: StaticRankContext) -> torch.Tensor:
@@ -1181,6 +1403,126 @@ class Magi2MultiHeadMoETP4(nn.Module):
         probs = F.normalize(scores.gather(-1, ids), p=1, dim=-1, eps=1e-12) * self.route_scale
         return probs, ids
 
+    def forward_heads_fp8_pipelined(
+        self,
+        heads_fp8: torch.Tensor,
+        comm: Magi2CommTP4,
+        local_rows: int,
+        *,
+        buf_a: torch.Tensor,
+        buf_b: torch.Tensor,
+        moe_runtime: tuple[Any, ...],
+        active_mask_info: Optional[tuple[torch.Tensor, int, torch.Tensor, int, int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """Per-head pipelined SM120 gated NVFP4 MoE + overlapped FP8-packed `head_to_seq` (`[4, M, 4, 264]`).
+
+        Expects `heads_fp8 [4, total_s, 258]` in `buf_b[4128*M : 8256*M]` and keeps `buf_a[2048*M : 8192*M]`
+        (shared + modality output) completely untouched for zero-VRAM single-pass `mhc_post_4_inplace`.
+        """
+        install_sm120_gated_moe_n2048()
+        from b12x._lib.quant.nvfp4_csf import decode_nvfp4_csf_pair
+        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import launch_sm120_moe
+
+        moe_ws, unit_scale, max_chunk, csf_s1, csf_s2, csf_dummy_ids = moe_runtime
+        lh, total_s, _ = heads_fp8.shape
+        d = self.d_head
+        e = self.num_experts
+        assert lh == 4 and d == 512
+        row_chunk = min(total_s, max_chunk)
+        out_head_bf16 = buf_a[: total_s * d].view(total_s, d)
+        use_comm_stream = (
+            comm.comm_stream is not None
+            and comm._ev_a is not None
+            and comm._ev_b is not None
+        )
+        main_stream = torch.cuda.current_stream(heads_fp8.device)
+        dma_pending = False
+
+        for h in range(lh):
+            e0, e1 = h * e, (h + 1) * e
+            b1 = self.W_gate_up.csf_batch(h)
+            b2 = self.W_down.csf_batch(h)
+            decode_nvfp4_csf_pair(
+                b1,
+                b2,
+                csf_dummy_ids,
+                csf_s1,
+                csf_s2,
+                mode=3,
+                program=_get_csf_pair_program(b1, b2),
+            )
+            w_gu_q = self.W_gate_up.weight[e0:e1]
+            w_gu_s2 = self.W_gate_up.weight_scale_2[e0:e1]
+            w_dn_q = self.W_down.weight[e0:e1]
+            w_dn_s2 = self.W_down.weight_scale_2[e0:e1]
+            wv = self._build_b12x_view(h, csf_s1, csf_s2)
+            g_idx = self.head_start + h
+            r_slice = slice(g_idx * e, (g_idx + 1) * e)
+            gate_h = self.router.weight[r_slice]
+            ebias_h = self.router.expert_bias[r_slice]
+            for s0 in range(0, total_s, row_chunk):
+                s1 = min(total_s, s0 + row_chunk)
+                x_c = dequant_fp8_packed_to_bf16(heads_fp8[h, s0:s1], dim=d)
+                bounds = (s0, *active_mask_info) if active_mask_info is not None else None
+                ids_i32, probs_f32 = fused_moe_router_topk8(
+                    x_c,
+                    gate_h,
+                    ebias_h,
+                    route_scale=self.route_scale,
+                    active_bounds=bounds,
+                )
+                launch_sm120_moe(
+                    a=x_c,
+                    topk_ids=ids_i32,
+                    topk_weights=probs_f32,
+                    w1_weight=w_gu_q,
+                    w1_weight_sf=csf_s1,
+                    w1_alpha=w_gu_s2,
+                    fc2_input_scale=unit_scale,
+                    input_global_scale=unit_scale,
+                    w2_weight=w_dn_q,
+                    w2_weight_sf=csf_s2,
+                    w2_alpha=w_dn_s2,
+                    num_experts=e,
+                    top_k=self.top_k,
+                    num_local_experts=e,
+                    scatter_output=out_head_bf16[s0:s1],
+                    activation="swigluoai_uninterleave",
+                    swiglu_alpha=1.702,
+                    swiglu_beta=1.0,
+                    swiglu_limit=7.0,
+                    quant_mode="nvfp4",
+                    fast_math=True,
+                    _workspace=moe_ws,
+                    _weight_views=wv,
+                )
+                del x_c, ids_i32, probs_f32
+
+            if dma_pending:
+                assert comm._ev_b is not None
+                main_stream.wait_event(comm._ev_b)
+                dma_pending = False
+
+            send_slice = (
+                buf_b[4096 * local_rows : 5152 * local_rows]
+                if h < lh - 1
+                else buf_b[4224 * local_rows : 5280 * local_rows]
+            )
+            fp8_send = quant_bf16_to_fp8_packed(out_head_bf16.unsqueeze(0), packed_bf16_dim=264, out=send_slice)
+            seq_h_dst = buf_b[h * 1056 * local_rows : (h + 1) * 1056 * local_rows]
+            if h < lh - 1 and use_comm_stream:
+                assert comm.comm_stream is not None and comm._ev_a is not None and comm._ev_b is not None
+                comm._ev_a.record(main_stream)
+                with torch.cuda.stream(comm.comm_stream):
+                    comm.comm_stream.wait_event(comm._ev_a)
+                    comm.head_to_seq(fp8_send, out=seq_h_dst, head_first=True)
+                    comm._ev_b.record(comm.comm_stream)
+                dma_pending = True
+            else:
+                comm.head_to_seq(fp8_send, out=seq_h_dst, head_first=True)
+
+        return buf_b[: 4224 * local_rows].view(lh, local_rows, self.world_size, 264)
+
     def forward_heads(
         self,
         heads: torch.Tensor,
@@ -1198,6 +1540,7 @@ class Magi2MultiHeadMoETP4(nn.Module):
     ) -> torch.Tensor:
         e = self.num_experts
         if moe_runtime is not None:
+            install_sm120_gated_moe_n2048()
             from b12x._lib.quant.nvfp4_csf import decode_nvfp4_csf_pair
             from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import launch_sm120_moe
 
@@ -1417,6 +1760,140 @@ class Magi2MoELayerTP4(nn.Module):
         self.modality_gate_up_proj = Magi2GroupedLinear(HIDDEN_SIZE, 2 * MOE_MODALITY_INTERMEDIATE, NUM_MODALITY, nvfp4=True)
         self.modality_down_proj = Magi2GroupedLinear(MOE_MODALITY_INTERMEDIATE, HIDDEN_SIZE, NUM_MODALITY, nvfp4=True)
 
+    def forward_normed_nvfp4(
+        self,
+        x4_slices: list[tuple[int, int, int, torch.Tensor, torch.Tensor]],
+        ctx: StaticRankContext,
+        comm: Magi2CommTP4,
+        tile_table: torch.Tensor,
+        total_tiles: torch.Tensor,
+        offsets_buf: torch.Tensor,
+        *,
+        act_gs: float = 16.0,
+        mhc_target: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        work_bufs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        moe_runtime: Optional[tuple[Any, ...]] = None,
+        v_active: Optional[torch.Tensor] = None,
+        ref_active: Optional[torch.Tensor] = None,
+        text_length: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """SM120 roofline MoE layer: native NVFP4 linears + FP8-packed overlapped DMA + gated N=2048 MoE + 1-pass mHC."""
+        rows = ctx.local_rows
+        dev = x4_slices[0][3].device if x4_slices else self.split_linear.weight.device
+        ws = comm.world_size
+        chunk = 16384
+        ms_chunks = comm._a2a_chunks(rows, (MOE_NUM_HEADS // ws) * 258, 2) if rows % 8 == 0 else 1
+        mo_chunks = comm._a2a_chunks(rows, 1 * 264, 2) if rows % 8 == 0 else 1
+        can_fp8_pipe = (
+            moe_runtime is not None
+            and work_bufs is not None
+            and work_bufs[1].numel() >= rows * 8256
+            and _plan_key("a2a", (ws, rows // ms_chunks, MOE_NUM_HEADS // ws, 258), torch.bfloat16) in comm.plans
+            and _plan_key("a2a", (ws, rows // mo_chunks, 1, 264), torch.bfloat16) in comm.plans
+        )
+        assert can_fp8_pipe and work_bufs is not None and moe_runtime is not None
+        buf_a, buf_b = work_bufs
+
+        # 1. Native NVFP4 `split_linear` -> pack directly to FP8-packed `[rows, 16, 258]` in `buf_b[:4128*rows]`.
+        wq_sp, ws_sp, alpha_sp = self.split_linear.nvfp4_params(act_gs=act_gs)
+        split_fp8_send = buf_b[: rows * 4128].view(rows, MOE_NUM_HEADS, 258)
+        for _m, off, n, a4_m, sa_m in x4_slices:
+            for c0 in range(0, n, chunk):
+                c1 = min(n, c0 + chunk)
+                sa_c = _slice_nvfp4_sa(sa_m, c0, c1, HIDDEN_SIZE)
+                sp_c = nvfp4_linear_b12x(a4_m[c0:c1], sa_c, wq_sp, ws_sp, alpha_sp)
+                quant_bf16_to_fp8_packed(
+                    sp_c.view(c1 - c0, MOE_NUM_HEADS, 512),
+                    packed_bf16_dim=258,
+                    out=split_fp8_send[off + c0 : off + c1],
+                )
+                del sp_c
+
+        # 2. Fire FP8-packed `split_x` `seq_to_head` on `comm_stream` into `buf_b[4128*rows : 8256*rows]`
+        #    concurrently with native NVFP4 `shared + modality` on `main_stream`!
+        heads_fp8_dst = buf_b[rows * 4128 : rows * 8256]
+        use_comm_stream = comm.comm_stream is not None and comm._ev_a is not None and comm._ev_b is not None
+        if use_comm_stream:
+            assert comm.comm_stream is not None and comm._ev_a is not None and comm._ev_b is not None
+            main_stream = torch.cuda.current_stream(dev)
+            comm._ev_a.record(main_stream)
+            with torch.cuda.stream(comm.comm_stream):
+                comm.comm_stream.wait_event(comm._ev_a)
+                heads_fp8 = comm.seq_to_head(split_fp8_send, out=heads_fp8_dst, head_first=True)
+                comm._ev_b.record(comm.comm_stream)
+        else:
+            heads_fp8 = comm.seq_to_head(split_fp8_send, out=heads_fp8_dst, head_first=True)
+
+        # 3. Compute native NVFP4 `shared + modality` into `buf_a[2048*rows : 8192*rows]` (NO mHC write yet!).
+        shared_mod = buf_a[rows * 2048 : rows * 8192].view(rows, HIDDEN_SIZE)
+        wq_sgu, ws_sgu, alpha_sgu = self.shared_gate_up_proj.nvfp4_params(act_gs=act_gs)
+        wq_sdn, ws_sdn, alpha_sdn = self.shared_down_proj.nvfp4_params(act_gs=32.0)
+        for m, off, n, a4_m, sa_m in x4_slices:
+            wq_mgu, ws_mgu, alpha_mgu = self.modality_gate_up_proj.nvfp4_params(m, act_gs=act_gs)
+            wq_mdn, ws_mdn, alpha_mdn = self.modality_down_proj.nvfp4_params(m, act_gs=32.0)
+            for c0 in range(0, n, chunk):
+                c1 = min(n, c0 + chunk)
+                i0, i1 = off + c0, off + c1
+                sa_c = _slice_nvfp4_sa(sa_m, c0, c1, HIDDEN_SIZE)
+                h4_s, sh_s = swiglu7_nvfp4_triton(nvfp4_linear_b12x(a4_m[c0:c1], sa_c, wq_sgu, ws_sgu, alpha_sgu), gs=32.0)
+                nvfp4_linear_b12x(h4_s, sh_s, wq_sdn, ws_sdn, alpha_sdn, out=shared_mod[i0:i1])
+                del h4_s, sh_s
+                h4_m, sh_m = swiglu7_nvfp4_triton(nvfp4_linear_b12x(a4_m[c0:c1], sa_c, wq_mgu, ws_mgu, alpha_mgu), gs=32.0)
+                shared_mod[i0:i1].add_(nvfp4_linear_b12x(h4_m, sh_m, wq_mdn, ws_mdn, alpha_mdn))
+                del h4_m, sh_m
+        x4_slices.clear()
+
+        if use_comm_stream:
+            assert comm._ev_b is not None
+            torch.cuda.current_stream(dev).wait_event(comm._ev_b)
+        del split_fp8_send
+
+        active_mask_info: Optional[tuple[torch.Tensor, int, torch.Tensor, int, int, torch.Tensor]] = None
+        if text_length is not None:
+            v_max_i = ctx.v_max if ctx.v_max > 0 else ctx.va_len
+            v_act_t = (
+                v_active
+                if v_active is not None
+                else torch.full((1,), v_max_i, dtype=torch.int64, device=dev)
+            )
+            ref_act_t = (
+                ref_active
+                if (ctx.ref_max > 0 and ref_active is not None)
+                else torch.zeros((1,), dtype=torch.int64, device=dev)
+            )
+            active_mask_info = (v_act_t, v_max_i, ref_act_t, v_max_i + ctx.ref_max, ctx.va_len, text_length)
+
+        # 4. 4-head pipelined gated NVFP4 MoE + overlapped FP8-packed `head_to_seq` into `buf_b[:4224*rows]`.
+        seq_4wave = self.moe_mlp.forward_heads_fp8_pipelined(
+            heads_fp8,
+            comm,
+            rows,
+            buf_a=buf_a,
+            buf_b=buf_b,
+            moe_runtime=moe_runtime,
+            active_mask_info=active_mask_info,
+        )
+        del heads_fp8
+
+        # 5. Native NVFP4 `merge_linear` + fused `mhc_post_4_add2_inplace(s, r_c, shared_mod)` (zero `add_` round-trip!).
+        acc = None if mhc_target is not None else torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev)
+        wq_mg, ws_mg, alpha_mg = self.merge_linear.nvfp4_params(act_gs=8.0)
+        for c0 in range(0, rows, chunk):
+            c1 = min(rows, c0 + chunk)
+            m4, sm = moe_fp8_packed_4wave_to_nvfp4(seq_4wave[:, c0:c1], gs=8.0)
+            r_c = nvfp4_linear_b12x(m4, sm, wq_mg, ws_mg, alpha_mg)
+            del m4, sm
+            if mhc_target is not None:
+                s_t, hp_t, hr_t = mhc_target
+                mhc_post_4_add2_inplace(s_t[c0:c1], r_c, shared_mod[c0:c1], hp_t[c0:c1], hr_t[c0:c1])
+            else:
+                assert acc is not None
+                r_c.add_(shared_mod[c0:c1])
+                acc[c0:c1].copy_(r_c)
+            del r_c
+        del seq_4wave, shared_mod
+        return acc
+
     def forward_normed_fp8(
         self,
         x8_box: list[tuple[torch.Tensor, torch.Tensor]],
@@ -1437,8 +1914,8 @@ class Magi2MoELayerTP4(nn.Module):
         rows = x8.shape[0]
         chunk = 16384
         use_head_first = moe_runtime is not None
-        heads_dst = None if work_bufs is None else work_bufs[1]
-        out_dst = None if work_bufs is None else work_bufs[0]
+        heads_dst = None if work_bufs is None else work_bufs[1][: rows * MOE_SPLIT_MERGE_INTERMEDIATE]
+        out_dst = None if work_bufs is None else work_bufs[0][: rows * MOE_SPLIT_MERGE_INTERMEDIATE]
         can_overlap = (
             use_head_first
             and work_bufs is not None
@@ -1621,12 +2098,11 @@ class Magi2HyperConnection(nn.Module):
         self.proj = Magi2GroupedLinear(n * c, 2 * n + n * n, num_modality, dtype=torch.float32)
         self.bias = nn.Parameter(torch.empty(2 * n + n * n, dtype=torch.float32))
 
-    def pre(
-        self, s: torch.Tensor, ctx: StaticRankContext, *, out: Optional[torch.Tensor] = None
+    def pre_logits_only(
+        self, s: torch.Tensor, ctx: StaticRankContext
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute `(h_post, h_res, pre_l)` without materializing `[T, C]` BF16 `mixed` (for fused pre-mix+RMSNorm+NVFP4)."""
         t, n, _ = s.shape
-        # Single-pass fused Triton `RMSNorm(s) @ W^T + bias` reads BF16 `s` once (eliminating
-        # the 805 MiB FP32 `xc` write+read per call; 5.8x faster with cos=1.00000000).
         if self.proj.num_modality == 1:
             h = mhc_pre_proj_fused(s.flatten(1), self.proj.weight, self.bias, eps=1e-6)
         else:
@@ -1647,6 +2123,12 @@ class Magi2HyperConnection(nn.Module):
         pre_l, post_l, res_l = h.split([n, n, n * n], dim=-1)
         h_post = (2.0 * torch.sigmoid(post_l)).to(s.dtype)
         h_res = sinkhorn_4x4(res_l.view(t, n, n))
+        return h_post, h_res, pre_l
+
+    def pre(
+        self, s: torch.Tensor, ctx: StaticRankContext, *, out: Optional[torch.Tensor] = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h_post, h_res, pre_l = self.pre_logits_only(s, ctx)
         mixed = mhc_pre_mix_4(s, pre_l, out=out)
         return h_post, h_res, mixed
 
@@ -1693,58 +2175,157 @@ class Magi2TransformerLayerTP4(nn.Module):
         s = x.view(rows, self.n, -1)
         inp_dst = None if work_bufs is None else work_bufs[0][: rows * HIDDEN_SIZE].view(rows, HIDDEN_SIZE)
         xn_dst = None if work_bufs is None else work_bufs[1][: rows * HIDDEN_SIZE].view(rows, HIDDEN_SIZE)
+        use_nvfp4_attn = self.attention.linear_qkv.nibble_swapped and self.attention.linear_proj.nibble_swapped and x.is_cuda
 
-        h_post, h_res, inp = self.mhc_attn.pre(s, ctx, out=inp_dst)
-        xn_box = [self.attention.pre_norm(inp, ctx.sizes, out=xn_dst)]
-        del inp
-        self.attention.forward_normed(
-            xn_box,
-            rope,
-            ctx,
-            text_length,
-            comm,
-            v_active=v_active,
-            ref_active=ref_active,
-            mhc_target=(s, h_post, h_res),
-            work_bufs=work_bufs,
-            spark_step_tau=spark_step_tau if self.is_moe else None,
-        )
-        del xn_box, h_post, h_res
-
-        h_post, h_res, inp = self.mhc_mlp.pre(s, ctx, out=inp_dst)
-        # Keep `x8` disjoint from `work_bufs[1]` on MoE layers so `comm.seq_to_head(split_x -> buf_b)`
-        # overlaps concurrently with `shared_mlp + modality_mlp + mhc_post_4_inplace` on `main_stream`.
-        x8_dst = (
-            None
-            if (work_bufs is None or (self.is_moe and comm.comm_stream is not None))
-            else work_bufs[1].view(torch.uint8)[: rows * HIDDEN_SIZE].view(torch.float8_e4m3fn).view(rows, HIDDEN_SIZE)
-        )
-        x8_sx = self.mlp.pre_norm.forward_fp8(inp, ctx.sizes, out8=x8_dst)
-        del inp
-        if self.is_moe:
-            x8_box = [x8_sx]
-            del x8_sx
-            self.mlp.forward_normed_fp8(
-                x8_box,
+        if use_nvfp4_attn:
+            h_post, h_res, pre_l = self.mhc_attn.pre_logits_only(s, ctx)
+            xn = xn_dst if xn_dst is not None else torch.empty((rows, HIDDEN_SIZE), dtype=s.dtype, device=s.device)
+            w_an = self.attention.pre_norm.weight.float().view(-1, HIDDEN_SIZE)
+            attn_x4_slices: list[tuple[int, int, int, torch.Tensor, torch.Tensor]] = []
+            if w_an.shape[0] == 1:
+                _, a4, sa = mhc_pre_mix_rmsnorm_nvfp4_triton(
+                    s, pre_l, w_an[0], self.attention.pre_norm.eps, gs=16.0, emit_bf16=True, out_bf16=xn
+                )
+                attn_x4_slices.append((0, 0, rows, a4, sa))
+            else:
+                off = 0
+                for m, n in enumerate(ctx.sizes):
+                    if n > 0:
+                        _, a4_m, sa_m = mhc_pre_mix_rmsnorm_nvfp4_triton(
+                            s[off : off + n],
+                            pre_l[off : off + n],
+                            w_an[m],
+                            self.attention.pre_norm.eps,
+                            gs=16.0,
+                            emit_bf16=True,
+                            out_bf16=xn[off : off + n],
+                        )
+                        attn_x4_slices.append((m, off, n, a4_m, sa_m))
+                        off += n
+            del pre_l
+            xn_box = [xn]
+            del xn
+            self.attention.forward_normed(
+                xn_box,
+                rope,
                 ctx,
+                text_length,
                 comm,
-                tile_table,
-                total_tiles,
-                offsets_buf,
-                mhc_target=(s, h_post, h_res),
-                work_bufs=work_bufs,
-                moe_runtime=moe_runtime,
                 v_active=v_active,
                 ref_active=ref_active,
-                text_length=text_length,
+                mhc_target=(s, h_post, h_res),
+                work_bufs=work_bufs,
+                spark_step_tau=spark_step_tau if self.is_moe else None,
+                x4_slices=attn_x4_slices,
+                act_gs=16.0,
             )
-            del x8_box
+            del xn_box, attn_x4_slices, h_post, h_res
         else:
-            x8, sx = x8_sx
-            del x8_sx
-            self.mlp.forward_normed_fp8(x8, sx, ctx, mhc_target=(s, h_post, h_res))
-            del x8, sx
-        del h_post, h_res
+            h_post, h_res, inp = self.mhc_attn.pre(s, ctx, out=inp_dst)
+            xn_box = [self.attention.pre_norm(inp, ctx.sizes, out=xn_dst)]
+            del inp
+            self.attention.forward_normed(
+                xn_box,
+                rope,
+                ctx,
+                text_length,
+                comm,
+                v_active=v_active,
+                ref_active=ref_active,
+                mhc_target=(s, h_post, h_res),
+                work_bufs=work_bufs,
+                spark_step_tau=spark_step_tau if self.is_moe else None,
+            )
+            del xn_box, h_post, h_res
+
+        use_nvfp4_mlp = (
+            x.is_cuda
+            and (
+                (self.is_moe and self.mlp.split_linear.nibble_swapped and moe_runtime is not None and work_bufs is not None and work_bufs[1].numel() >= rows * 8256)
+                or ((not self.is_moe) and self.mlp.gate_up_proj.nibble_swapped)
+            )
+        )
+        if use_nvfp4_mlp:
+            h_post, h_res, pre_l = self.mhc_mlp.pre_logits_only(s, ctx)
+            w_mn = self.mlp.pre_norm.weight.float().view(-1, HIDDEN_SIZE)
+            mlp_x4_slices: list[tuple[int, int, int, torch.Tensor, torch.Tensor]] = []
+            if w_mn.shape[0] == 1:
+                _, a4, sa = mhc_pre_mix_rmsnorm_nvfp4_triton(
+                    s, pre_l, w_mn[0], self.mlp.pre_norm.eps, gs=16.0, emit_bf16=False
+                )
+                mlp_x4_slices.append((0, 0, rows, a4, sa))
+            else:
+                off = 0
+                for m, n in enumerate(ctx.sizes):
+                    if n > 0:
+                        _, a4_m, sa_m = mhc_pre_mix_rmsnorm_nvfp4_triton(
+                            s[off : off + n],
+                            pre_l[off : off + n],
+                            w_mn[m],
+                            self.mlp.pre_norm.eps,
+                            gs=16.0,
+                            emit_bf16=False,
+                        )
+                        mlp_x4_slices.append((m, off, n, a4_m, sa_m))
+                        off += n
+            del pre_l
+            if self.is_moe:
+                self.mlp.forward_normed_nvfp4(
+                    mlp_x4_slices,
+                    ctx,
+                    comm,
+                    tile_table,
+                    total_tiles,
+                    offsets_buf,
+                    act_gs=16.0,
+                    mhc_target=(s, h_post, h_res),
+                    work_bufs=work_bufs,
+                    moe_runtime=moe_runtime,
+                    v_active=v_active,
+                    ref_active=ref_active,
+                    text_length=text_length,
+                )
+            else:
+                self.mlp.forward_normed_nvfp4(
+                    mlp_x4_slices,
+                    ctx,
+                    act_gs=16.0,
+                    mhc_target=(s, h_post, h_res),
+                )
+            del mlp_x4_slices, h_post, h_res
+        else:
+            h_post, h_res, inp = self.mhc_mlp.pre(s, ctx, out=inp_dst)
+            x8_dst = (
+                None
+                if (work_bufs is None or (self.is_moe and comm.comm_stream is not None))
+                else work_bufs[1].view(torch.uint8)[: rows * HIDDEN_SIZE].view(torch.float8_e4m3fn).view(rows, HIDDEN_SIZE)
+            )
+            x8_sx = self.mlp.pre_norm.forward_fp8(inp, ctx.sizes, out8=x8_dst)
+            del inp
+            if self.is_moe:
+                x8_box = [x8_sx]
+                del x8_sx
+                self.mlp.forward_normed_fp8(
+                    x8_box,
+                    ctx,
+                    comm,
+                    tile_table,
+                    total_tiles,
+                    offsets_buf,
+                    mhc_target=(s, h_post, h_res),
+                    work_bufs=work_bufs,
+                    moe_runtime=moe_runtime,
+                    v_active=v_active,
+                    ref_active=ref_active,
+                    text_length=text_length,
+                )
+                del x8_box
+            else:
+                x8, sx = x8_sx
+                del x8_sx
+                self.mlp.forward_normed_fp8(x8, sx, ctx, mhc_target=(s, h_post, h_res))
+                del x8, sx
+            del h_post, h_res
         return s.reshape(rows, -1)
 
 
@@ -1941,6 +2522,15 @@ class Magi2TransformerTP4(nn.Module):
                             tmp = ((tmp & 0x0F) << 4) | ((tmp >> 4) & 0x0F)
                         dst = _persistent_like(tmp, device)
                         del tmp
+                    elif isinstance(owner, Magi2GroupedLinear) and owner.nvfp4 and attr == "weight":
+                        # Convert MAGI-2 dense NVFP4 weights ONCE at load time to SM120 ModelOpt lo-nibble-first layout
+                        # for native ~1,050 TFLOPS `flashinfer.mm_fp4(..., backend="b12x")` (+0 B VRAM!).
+                        tmp = cpu_tensor.to(device=device, non_blocking=False)
+                        del cpu_tensor
+                        tmp = ((tmp & 0x0F) << 4) | ((tmp >> 4) & 0x0F)
+                        dst = _persistent_like(tmp, device)
+                        del tmp
+                        owner.nibble_swapped = True
                     else:
                         dst = _persistent_like(cpu_tensor, device)
                         del cpu_tensor
@@ -2415,12 +3005,12 @@ class Magi2VideoAudioDenoiser(nn.Module):
         hidden[:, :TIME_CHANNEL_DIM].copy_(time_features.to(hidden.dtype))
         del local_x, local_text, raw_t, time_features
 
-        # Allocate two reusable ping-pong workspace buffers `[local_rows * 8192]` BF16 plus ONE
-        # reusable `max_bytes` (128 MiB) in-place DMA scratch buffer on `main_stream` (eliminates
-        # all `comm_stream` caching-allocator segments -> saves ~1.8 GiB VRAM across 126 graphs!).
+        # Allocate two reusable ping-pong workspace buffers (`buf_a`: `local_rows * 8192`, `buf_b`: `local_rows * 8256`
+        # so FP8-packed `split_x` send + recv fit side-by-side with zero extra allocations) plus ONE reusable 128 MiB DMA scratch.
+        install_sm120_gated_moe_n2048()
         work_elems = ctx.local_rows * (NUM_HEADS_Q * HEAD_DIM)
         buf_a = torch.empty((work_elems,), dtype=hidden.dtype, device=device)
-        buf_b = torch.empty((work_elems,), dtype=hidden.dtype, device=device)
+        buf_b = torch.empty((ctx.local_rows * 8256,), dtype=hidden.dtype, device=device)
         work_bufs = (buf_a, buf_b)
         dma_scratch = torch.empty((self.comm.max_bytes,), dtype=torch.uint8, device=device)
         self.comm._dma_scratch = dma_scratch
@@ -2428,7 +3018,7 @@ class Magi2VideoAudioDenoiser(nn.Module):
         from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import allocate_sm120_moe_workspace
 
         d_head = MOE_SPLIT_MERGE_INTERMEDIATE // MOE_NUM_HEADS
-        moe_row_chunk = min(ctx.total_rows, 32768)
+        moe_row_chunk = min(ctx.total_rows, 65536)
         moe_ws = allocate_sm120_moe_workspace(
             state_E=MOE_NUM_EXPERTS,
             weight_E=MOE_NUM_EXPERTS,
@@ -2812,9 +3402,10 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         hidden[:, :TIME_CHANNEL_DIM].copy_(time_features.to(hidden.dtype))
         del local_x, local_text, raw_t, time_features
 
+        install_sm120_gated_moe_n2048()
         work_elems = ctx.local_rows * (NUM_HEADS_Q * HEAD_DIM)
         buf_a = torch.empty((work_elems,), dtype=hidden.dtype, device=device)
-        buf_b = torch.empty((work_elems,), dtype=hidden.dtype, device=device)
+        buf_b = torch.empty((ctx.local_rows * 8256,), dtype=hidden.dtype, device=device)
         work_bufs = (buf_a, buf_b)
         dma_scratch = torch.empty((self.comm.max_bytes,), dtype=torch.uint8, device=device)
         self.comm._dma_scratch = dma_scratch
@@ -2822,7 +3413,7 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import allocate_sm120_moe_workspace
 
         d_head = MOE_SPLIT_MERGE_INTERMEDIATE // MOE_NUM_HEADS
-        moe_row_chunk = min(ctx.total_rows, 32768)
+        moe_row_chunk = min(ctx.total_rows, 65536)
         moe_ws = allocate_sm120_moe_workspace(
             state_E=MOE_NUM_EXPERTS,
             weight_E=MOE_NUM_EXPERTS,

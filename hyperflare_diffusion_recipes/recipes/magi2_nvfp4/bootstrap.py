@@ -102,6 +102,10 @@ from .recipe import (
     TEXT_EMBED_DIM,
     TIER0_MAX_TEXT_TOKENS,
     UNIVERSAL_AUDIO_MAX,
+    UNIVERSAL_TIER0P5_MAX_TEXT,
+    UNIVERSAL_TIER0P5_PROFILE_12P5FPS,
+    UNIVERSAL_TIER0P5_PROFILE_25FPS,
+    UNIVERSAL_TIER0P5_TOTAL_ROWS,
     UNIVERSAL_TIER1_PROFILE_12P5FPS,
     UNIVERSAL_TIER1_PROFILE_25FPS,
     UNIVERSAL_TIER1_TOTAL_ROWS,
@@ -651,10 +655,6 @@ class _Magi2DenoiseForward(nn.Module):
         prompt_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
         text_length = torch.empty((1, 1), dtype=torch.int32, device=device)
         full_latents = torch.empty((1, self.max_patch_tokens, AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=device)
-        ref_latents = torch.empty((1, MAX_REF_LATENT_TOKENS, VIDEO_LATENT_CHANNELS), dtype=self.prompt_dtype, device=device)
-        ref_items = torch.empty((1, MAX_REF_ITEMS, 6), dtype=torch.int32, device=device)
-        ref_item_count = torch.empty((1, 1), dtype=torch.int32, device=device)
-        ref_active = torch.empty((1, 1), dtype=torch.int32, device=device)
         ff_latent = torch.empty((1, MAX_FIRST_FRAME_TOKENS, VIDEO_LATENT_CHANNELS), dtype=self.prompt_dtype, device=device)
         ff_hw = torch.empty((1, 2), dtype=torch.int32, device=device)
         has_ff = torch.empty((1, 1), dtype=torch.int32, device=device)
@@ -662,13 +662,27 @@ class _Magi2DenoiseForward(nn.Module):
         self.exec_buffers.arena.gather_region("prompt_embeds", safe_state_rows, prompt_embeds)
         self.exec_buffers.arena.gather_region("text_length", safe_state_rows, text_length)
         self.exec_buffers.arena.gather_region("latents", safe_state_rows, full_latents)
-        self.exec_buffers.arena.gather_region("ref_latents", safe_state_rows, ref_latents)
-        self.exec_buffers.arena.gather_region("ref_items", safe_state_rows, ref_items)
-        self.exec_buffers.arena.gather_region("ref_item_count", safe_state_rows, ref_item_count)
-        self.exec_buffers.arena.gather_region("ref_active", safe_state_rows, ref_active)
         self.exec_buffers.arena.gather_region("first_frame_latent", safe_state_rows, ff_latent)
         self.exec_buffers.arena.gather_region("first_frame_hw", safe_state_rows, ff_hw)
         self.exec_buffers.arena.gather_region("has_first_frame", safe_state_rows, has_ff)
+
+        needs_refs = self.is_universal or self.denoiser.ref_max > 0
+        if needs_refs:
+            ref_latents: Optional[torch.Tensor] = torch.empty(
+                (1, MAX_REF_LATENT_TOKENS, VIDEO_LATENT_CHANNELS), dtype=self.prompt_dtype, device=device
+            )
+            ref_items: Optional[torch.Tensor] = torch.empty((1, MAX_REF_ITEMS, 6), dtype=torch.int32, device=device)
+            ref_item_count: Optional[torch.Tensor] = torch.empty((1, 1), dtype=torch.int32, device=device)
+            ref_active: Optional[torch.Tensor] = torch.empty((1, 1), dtype=torch.int32, device=device)
+            self.exec_buffers.arena.gather_region("ref_latents", safe_state_rows, ref_latents)
+            self.exec_buffers.arena.gather_region("ref_items", safe_state_rows, ref_items)
+            self.exec_buffers.arena.gather_region("ref_item_count", safe_state_rows, ref_item_count)
+            self.exec_buffers.arena.gather_region("ref_active", safe_state_rows, ref_active)
+        else:
+            ref_latents = None
+            ref_items = None
+            ref_item_count = None
+            ref_active = None
 
         if self.is_universal:
             stored_latents = full_latents
@@ -687,7 +701,7 @@ class _Magi2DenoiseForward(nn.Module):
             extra_kwargs["video_frames"] = self.exec_buffers.video_frames[:1]
         prompt_embeds_in = (
             prompt_embeds
-            if self.is_universal or self.denoiser.max_text_tokens >= self.prompt_shape[0]
+            if self.denoiser.max_text_tokens >= self.prompt_shape[0]
             else prompt_embeds[:, : self.denoiser.max_text_tokens].contiguous()
         )
         next_latents = self.denoiser(
@@ -700,8 +714,8 @@ class _Magi2DenoiseForward(nn.Module):
             seed=seed,
             ref_latents=ref_latents,
             ref_items=ref_items,
-            ref_item_count=ref_item_count.reshape(1),
-            ref_active=ref_active.reshape(1),
+            ref_item_count=None if ref_item_count is None else ref_item_count.reshape(1),
+            ref_active=None if ref_active is None else ref_active.reshape(1),
             first_frame_latent=ff_latent,
             first_frame_hw=ff_hw.reshape(2),
             has_first_frame=has_ff.reshape(1),
@@ -1128,8 +1142,27 @@ def prepare_rank(
         is_half = fps_val < 20.0
         fps_tag = magi2_fps_label(fps_val)
         rep_v = rep_variant_by_fps[fps_val]
+        t0p5_profile = UNIVERSAL_TIER0P5_PROFILE_12P5FPS if is_half else UNIVERSAL_TIER0P5_PROFILE_25FPS
         t1_profile = UNIVERSAL_TIER1_PROFILE_12P5FPS if is_half else UNIVERSAL_TIER1_PROFILE_25FPS
         t2_profile = UNIVERSAL_TIER2_PROFILE_12P5FPS if is_half else UNIVERSAL_TIER2_PROFILE_25FPS
+        denoisers_by_profile[t0p5_profile] = (
+            f"denoise_b1_ref65k_{fps_tag}",
+            0,
+            Magi2UniversalVideoAudioDenoiser(
+                transformer,
+                comm,
+                fps=fps_val,
+                total_rows=UNIVERSAL_TIER0P5_TOTAL_ROWS,
+                audio_max=UNIVERSAL_AUDIO_MAX,
+                max_text_tokens=min(params.max_text_tokens, UNIVERSAL_TIER0P5_MAX_TEXT),
+                max_patch_tokens=max_patch_tokens,
+                max_ref_alloc=MAX_REF_LATENT_TOKENS,
+                steps=params.steps,
+                bucket_specs=specs,
+                device=torch_device,
+            ),
+        )
+        variant_by_profile[t0p5_profile] = rep_v
         denoisers_by_profile[t1_profile] = (
             f"denoise_b1_ref64k_{fps_tag}",
             0,
@@ -1429,6 +1462,9 @@ def prepare_rank(
                     _q_out = torch.zeros((16, lr * world_size, 128), dtype=torch.bfloat16, device=torch_device)
                     _q_out = comm.head_to_seq(_q_out, head_first=True)
                     del _q_out
+                    _aw = torch.zeros((8, lr * world_size, 66), dtype=torch.bfloat16, device=torch_device)
+                    _aw = comm.head_to_seq(_aw, head_first=True)
+                    del _aw
                     _kv = torch.zeros((lr, 8, 192), dtype=torch.bfloat16, device=torch_device)
                     _kv = comm.seq_to_head(_kv, head_first=True)
                     del _kv
@@ -1439,6 +1475,12 @@ def prepare_rank(
                     _m = comm.seq_to_head(_m, head_first=True)
                     _m = comm.head_to_seq(_m, head_first=True)
                     del _m
+                    _ms = torch.zeros((lr, 16, 258), dtype=torch.bfloat16, device=torch_device)
+                    _ms = comm.seq_to_head(_ms, head_first=True)
+                    del _ms
+                    _mo = torch.zeros((1, lr * world_size, 264), dtype=torch.bfloat16, device=torch_device)
+                    _mo = comm.head_to_seq(_mo, head_first=True)
+                    del _mo
                     _o = torch.zeros((lr, AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=torch_device)
                     _o = comm.all_gather_rows(_o)
                     del _o
@@ -1510,7 +1552,7 @@ def prepare_rank(
 
         total_graphs = len(capture_order)
         max_local_rows = max((d.local_rows for d in all_denoisers), default=0)
-        denoise_prime_bytes = max_local_rows * (4 * HIDDEN_SIZE + 2 * 8192) * 2 + int(1.20 * (1 << 30))
+        denoise_prime_bytes = max_local_rows * (4 * HIDDEN_SIZE + 8192 + 8256) * 2 + int(1.35 * (1 << 30))
         max_hw = max((v.width * v.height for v in variants), default=0)
         decode_prime_bytes = int(6.5 * (1 << 30)) if max_hw >= 720 * 960 else int(3.5 * (1 << 30))
         prime_bytes = ((max(denoise_prime_bytes, decode_prime_bytes) + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
@@ -1673,7 +1715,7 @@ def prepare_rank(
         core_parameters=_MAGI2_CORE_PARAMETERS,
         iteration_bounds=iter_bounds,
     )
-    identity_payload = f"mesmertech/MAGI-2-NVFP4:ref-v4-csf60s-16k-spark:{params.steps}:" + ",".join(
+    identity_payload = f"mesmertech/MAGI-2-NVFP4:ref-v5-roofline-nvfp4-t0p5-spark:{params.steps}:" + ",".join(
         f"{v.label}:{v.patch_tokens}" for v in variants
     )
     resolved_identity = hashlib.sha256(identity_payload.encode("utf-8")).hexdigest()
