@@ -943,6 +943,184 @@ def qk_norm_rope_into(
 
 
 @triton.jit
+def _quant_q_fp8_local_a2a_kernel(
+    Q,
+    Q8,
+    QScale,
+    S,
+    stride_qs,
+    stride_qh,
+    stride_q8s,
+    stride_q8h,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+):
+    """Per-(BM-block, head) FP8 E4M3 quantize local Q `[S, H, D]` -> `[S, H, D]` FP8 + `[S//BM, H]` FP32."""
+    nb = tl.program_id(0)
+    h = tl.program_id(1)
+    rs = nb * BM + tl.arange(0, BM)
+    mask = rs < S
+    rd = tl.arange(0, D)
+    ptrs = Q + rs[:, None].to(tl.int64) * stride_qs + h.to(tl.int64) * stride_qh + rd[None, :]
+    q = tl.load(ptrs, mask=mask[:, None], other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(q))
+    sc = tl.maximum(amax / 448.0, 1e-12)
+    q8 = tl.clamp(q / sc, -448.0, 448.0).to(tl.float8e4nv)
+    out_ptrs = Q8 + rs[:, None].to(tl.int64) * stride_q8s + h.to(tl.int64) * stride_q8h + rd[None, :]
+    tl.store(out_ptrs, q8, mask=mask[:, None])
+    tl.store(QScale + nb.to(tl.int64) * H + h, sc)
+
+
+def quant_q_fp8_local_for_a2a(
+    q: torch.Tensor,
+    *,
+    out_q8: torch.Tensor | None = None,
+    bm: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize local `[S, H, D]` BF16 Q into `[S, H, D]` FP8 + `[S // bm, H]` FP32 scales prior to `seq_to_head`."""
+    s, h, d = q.shape
+    assert s % bm == 0, f"local_rows ({s}) must be divisible by BM ({bm}) for pre-DMA FP8 Q quantization"
+    num_blks = s // bm
+    q8 = out_q8 if out_q8 is not None else torch.empty((s, h, d), dtype=torch.float8_e4m3fn, device=q.device)
+    q_scale = torch.empty((num_blks, h), dtype=torch.float32, device=q.device)
+    with torch.cuda.device(q.device):
+        _quant_q_fp8_local_a2a_kernel[(num_blks, h)](
+            q,
+            q8,
+            q_scale,
+            s,
+            q.stride(0),
+            q.stride(1),
+            q8.stride(0),
+            q8.stride(1),
+            H=h,
+            D=d,
+            BM=bm,
+            num_warps=4,
+        )
+    return q8, q_scale
+
+
+@triton.jit
+def _quant_k_smooth_fp8_local_a2a_kernel(
+    K,
+    KMean,
+    K8,
+    KScale,
+    S,
+    stride_ks,
+    stride_kg,
+    stride_k8s,
+    stride_k8g,
+    G: tl.constexpr,
+    D: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Per-(BN-block, kv_head) K-smoothed FP8 quantize local `(K - KMean)` `[S, G, D]` -> `[S, G, D]` FP8 + `[S//BN, G]` FP32."""
+    nb = tl.program_id(0)
+    g = tl.program_id(1)
+    rn = nb * BN + tl.arange(0, BN)
+    mask = rn < S
+    rd = tl.arange(0, D)
+    ptrs = K + rn[:, None].to(tl.int64) * stride_ks + g.to(tl.int64) * stride_kg + rd[None, :]
+    k = tl.load(ptrs, mask=mask[:, None], other=0.0).to(tl.float32)
+    km = tl.load(KMean + g.to(tl.int64) * D + rd).to(tl.float32)
+    k = tl.where(mask[:, None], k - km[None, :], 0.0)
+    amax = tl.max(tl.abs(k))
+    sc = tl.maximum(amax / 448.0, 1e-12)
+    k8 = tl.clamp(k / sc, -448.0, 448.0).to(tl.float8e4nv)
+    out_ptrs = K8 + rn[:, None].to(tl.int64) * stride_k8s + g.to(tl.int64) * stride_k8g + rd[None, :]
+    tl.store(out_ptrs, k8, mask=mask[:, None])
+    tl.store(KScale + nb.to(tl.int64) * G + g, sc)
+
+
+def quant_k_smooth_fp8_local_for_a2a(
+    k: torch.Tensor,
+    k_mean: torch.Tensor,
+    *,
+    bn: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """K-smooth & quantize local `[S, G, D]` BF16 K into `[S, G, D]` FP8 + `[S // bn, G]` FP32 scales prior to `seq_to_head`."""
+    s, g, d = k.shape
+    assert s % bn == 0, f"local_rows ({s}) must be divisible by BN ({bn}) for pre-DMA FP8 K quantization"
+    num_blks = s // bn
+    k8 = torch.empty((s, g, d), dtype=torch.float8_e4m3fn, device=k.device)
+    k_scale = torch.empty((num_blks, g), dtype=torch.float32, device=k.device)
+    with torch.cuda.device(k.device):
+        _quant_k_smooth_fp8_local_a2a_kernel[(num_blks, g)](
+            k,
+            k_mean.contiguous(),
+            k8,
+            k_scale,
+            s,
+            k.stride(0),
+            k.stride(1),
+            k8.stride(0),
+            k8.stride(1),
+            G=g,
+            D=d,
+            BN=bn,
+            num_warps=4,
+        )
+    return k8, k_scale
+
+
+@triton.jit
+def _v_per_channel_scale_part_kernel(
+    V,
+    PartMax,
+    LIMIT,
+    stride_vs,
+    stride_vg,
+    D: tl.constexpr,
+    CHUNK_S: tl.constexpr,
+):
+    """Single-pass partial per-channel absmax reduction over `V[:LIMIT]` (zero temporary copy)."""
+    chunk = tl.program_id(0)
+    g = tl.program_id(1)
+    rd = tl.arange(0, D)
+    s0 = chunk * CHUNK_S
+    v_base = V + g.to(tl.int64) * stride_vg
+    acc = tl.zeros((D,), dtype=tl.float32)
+    for step in range(0, CHUNK_S, 64):
+        rs = s0 + step + tl.arange(0, 64)
+        m = rs < LIMIT
+        v = tl.load(v_base + rs[:, None].to(tl.int64) * stride_vs + rd[None, :], mask=m[:, None], other=0.0).to(
+            tl.float32
+        )
+        acc = tl.maximum(acc, tl.max(tl.abs(v), axis=0))
+    num_chunks = (LIMIT + CHUNK_S - 1) // CHUNK_S
+    tl.store(PartMax + (g.to(tl.int64) * num_chunks + chunk) * D + rd, acc)
+
+
+def compute_v_per_channel_scale(v: torch.Tensor, active_limit: int, *, head_first: bool = False) -> torch.Tensor:
+    """Zero-copy per-channel FP8 V scale `[G, D]` FP32 over `v[:active_limit]` (supports strided head-first `[G, S, D]`)."""
+    if head_first:
+        groups, rows, dim = v.shape
+        stride_vg, stride_vs = v.stride(0), v.stride(1)
+    else:
+        rows, groups, dim = v.shape
+        stride_vs, stride_vg = v.stride(0), v.stride(1)
+    limit = max(1, min(int(rows), int(active_limit)))
+    chunk_s = 2048
+    num_chunks = triton.cdiv(limit, chunk_s)
+    part_max = torch.empty((groups, num_chunks, dim), dtype=torch.float32, device=v.device)
+    with torch.cuda.device(v.device):
+        _v_per_channel_scale_part_kernel[(num_chunks, groups)](
+            v,
+            part_max,
+            limit,
+            stride_vs,
+            stride_vg,
+            D=dim,
+            CHUNK_S=chunk_s,
+            num_warps=4,
+        )
+    return (part_max.amax(dim=1) / 448.0).clamp_(min=1e-12).contiguous()
+
+
+@triton.jit
 def _quant_block_q_fp8_with_shift_kernel(
     Q,
     KMean,
@@ -1204,6 +1382,282 @@ def _sage_fp8_flash_attn_sinks_kernel(
     tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
 
 
+@triton.jit
+def _sage_fp8_prequant_sinks_kernel(
+    Q8,
+    K8,
+    V8_T,
+    QScale,
+    KScale,
+    VScale,
+    KMean,
+    Sinks,
+    Out,
+    V_ACT_PTR,
+    REF_ACT_PTR,
+    TEXT_LEN_PTR,
+    S_TOTAL,
+    V_MAX,
+    REF_END,
+    VA_LEN,
+    NUM_Q_BLKS,
+    NUM_K_BLKS,
+    stride_q8_h,
+    stride_q8_s,
+    stride_k8_g,
+    stride_k8_s,
+    stride_os,
+    stride_oh,
+    SM_SCALE: tl.constexpr,
+    PER_KV: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """Fused SM120 SageFP8 FlashAttention on pre-quantized FP8 Q/K with in-register `q · k_mean` sink shift."""
+    pid_m = tl.program_id(0)
+    h = tl.program_id(1)
+    kv_h = h // PER_KV
+
+    rm = pid_m * BM + tl.arange(0, BM)
+    m_mask = rm < S_TOTAL
+    rd = tl.arange(0, D)
+    rbn = tl.arange(0, BN)
+
+    v_act = tl.load(V_ACT_PTR).to(tl.int32)
+    ref_act = tl.load(REF_ACT_PTR).to(tl.int32)
+    text_len = tl.load(TEXT_LEN_PTR).to(tl.int32)
+    ref_valid_end = V_MAX + ref_act
+    valid_end = VA_LEN + text_len
+
+    # Fast early-out for completely inactive query tiles.
+    tile_start = pid_m * BM
+    tile_end = tile_start + BM
+    tile_has_active = (
+        (tile_start < v_act)
+        | ((ref_act > 0) & (tile_end > V_MAX) & (tile_start < ref_valid_end))
+        | ((tile_end > REF_END) & (tile_start < valid_end))
+    )
+    if not tile_has_active:
+        o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
+        tl.store(o_ptrs, tl.zeros((BM, D), dtype=tl.bfloat16), mask=m_mask[:, None])
+        return
+
+    q_base = Q8 + h.to(tl.int64) * stride_q8_h
+    q = tl.load(q_base + rm[:, None].to(tl.int64) * stride_q8_s + rd[None, :], mask=m_mask[:, None], other=0.0)
+    qs_scaled = tl.load(QScale + h.to(tl.int64) * NUM_Q_BLKS + pid_m) * (SM_SCALE * 1.4426950408889634)
+
+    m_i = tl.full((BM,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BM,), dtype=tl.float32)
+    acc = tl.zeros((BM, D), dtype=tl.float32)
+
+    k_head = K8 + kv_h.to(tl.int64) * stride_k8_g
+    ks_head = KScale + kv_h.to(tl.int64) * NUM_K_BLKS
+    v_head = V8_T + kv_h.to(tl.int64) * NUM_K_BLKS * D * BN
+
+    # Loop 1: Fast unmasked inner loop for full video blocks [0 : n_full * BN).
+    n_full = v_act // BN
+    for nb in range(0, n_full):
+        k_blk = tl.load(k_head + (nb * BN + rbn[:, None]).to(tl.int64) * stride_k8_s + rd[None, :])
+        s_k = qs_scaled * tl.load(ks_head + nb)
+        qk_raw = tl.dot(q, tl.trans(k_blk))
+        m_ij = tl.maximum(m_i, tl.max(qk_raw, axis=1) * s_k)
+        alpha = tl.math.exp2(m_i - m_ij)
+        bias_m = 8.0 - m_ij
+        p256 = tl.math.exp2(tl.fma(qk_raw, s_k, bias_m[:, None]))
+        acc = acc * alpha[:, None]
+        v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+        acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+        l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+        m_i = m_ij
+
+    # Partial video tail block [n_full * BN : v_act).
+    if n_full * BN < v_act:
+        rn = n_full * BN + rbn
+        ok = rn < v_act
+        k_blk = tl.load(k_head + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
+        s_k = qs_scaled * tl.load(ks_head + n_full)
+        qk = tl.dot(q, tl.trans(k_blk)) * s_k
+        qk = tl.where(ok[None, :], qk, float("-inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.math.exp2(m_i - m_ij)
+        p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+        acc = acc * alpha[:, None]
+        v_t = tl.load(v_head + n_full.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+        acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+        l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+        m_i = m_ij
+
+    # Loop 2: Active reference image/video latent tokens [V_MAX : V_MAX + ref_act).
+    if ref_act > 0:
+        ref_start_blk = V_MAX // BN
+        ref_end_blk = (ref_valid_end + BN - 1) // BN
+        for nb in range(ref_start_blk, ref_end_blk):
+            rn = nb * BN + rbn
+            ok = (rn >= V_MAX) & (rn < ref_valid_end)
+            k_blk = tl.load(k_head + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
+            s_k = qs_scaled * tl.load(ks_head + nb)
+            qk = tl.dot(q, tl.trans(k_blk)) * s_k
+            qk = tl.where(ok[None, :], qk, float("-inf"))
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+            acc = acc * alpha[:, None]
+            v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+            acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+            l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+            m_i = m_ij
+
+    # Loop 3: Audio + active text [REF_END : valid_end).
+    at_start_blk = REF_END // BN
+    at_end_blk = (valid_end + BN - 1) // BN
+    for nb in range(at_start_blk, at_end_blk):
+        rn = nb * BN + rbn
+        ok = (rn >= REF_END) & (rn < valid_end)
+        k_blk = tl.load(k_head + rn[:, None].to(tl.int64) * stride_k8_s + rd[None, :])
+        s_k = qs_scaled * tl.load(ks_head + nb)
+        qk = tl.dot(q, tl.trans(k_blk)) * s_k
+        qk = tl.where(ok[None, :], qk, float("-inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.math.exp2(m_i - m_ij)
+        p256 = tl.math.exp2(qk + (8.0 - m_ij)[:, None])
+        acc = acc * alpha[:, None]
+        v_t = tl.load(v_head + nb.to(tl.int64) * (D * BN) + rd[:, None].to(tl.int64) * BN + rbn[None, :])
+        acc = tl.dot(p256.to(tl.float8e4nv), tl.trans(v_t), acc)
+        l_i = tl.fma(l_i, alpha, tl.sum(p256, axis=1))
+        m_i = m_ij
+
+    # Exact in-register sink shift for K-smoothing: `q_dequant · k_mean * sm_scale * log2(e)`.
+    # Eliminates both the `[H, Q_SPAD]` HBM `QShift` tensor and any PCIe transfer of `q_shift`!
+    vs = tl.load(VScale + kv_h.to(tl.int64) * D + rd)
+    km = tl.load(KMean + kv_h.to(tl.int64) * D + rd).to(tl.float32)
+    q_shift_log2 = tl.sum(q.to(tl.float32) * km[None, :], axis=1) * qs_scaled
+    sv = tl.load(Sinks + h).to(tl.float32) * 1.4426950408889634 - q_shift_log2
+    m_f = tl.maximum(m_i, sv)
+    alpha_f = tl.math.exp2(m_i - m_f)
+    w_sink256 = tl.math.exp2(sv - m_f + 8.0)
+    out = (acc * (alpha_f[:, None] * vs[None, :])) / (l_i * alpha_f + w_sink256)[:, None]
+
+    q_ok = m_mask & (
+        (rm < v_act)
+        | ((rm >= V_MAX) & (rm < ref_valid_end))
+        | ((rm >= REF_END) & (rm < valid_end))
+    )
+    out = tl.where(q_ok[:, None], out, 0.0)
+    o_ptrs = Out + rm[:, None].to(tl.int64) * stride_os + h.to(tl.int64) * stride_oh + rd[None, :]
+    tl.store(o_ptrs, out.to(tl.bfloat16), mask=m_mask[:, None])
+
+
+def attention_with_sinks_prequant_qk(
+    q8: torch.Tensor,
+    k8: torch.Tensor,
+    v_head: torch.Tensor,
+    q_scale: torch.Tensor,
+    k_scale: torch.Tensor,
+    k_mean: torch.Tensor,
+    sinks: torch.Tensor,
+    va_len: int,
+    max_text_len: int,
+    text_length: torch.Tensor,
+    *,
+    v_min: int | None = None,
+    v_max: int | None = None,
+    v_active: torch.Tensor | None = None,
+    ref_max: int = 0,
+    ref_active: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    v8_work_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """SM120 SageFP8 GQA FlashAttention consuming pre-quantized head-first FP8 `q8 [H, S, D]` and `k8 [G, S, D]`.
+
+    `v_head` is head-first `[G, S, D]` BF16 (may be strided along S, e.g. sliced from packed KV).
+    Writes head-first `[H, S, D]` BF16 directly into `out` with zero HBM `QShift` or `k[:prefix].float()` copies.
+    """
+    heads, rows, dim = q8.shape
+    groups = k8.shape[0]
+    per_kv = heads // groups
+    scale = dim**-0.5
+    device = q8.device
+    bm, bn = 128, 128
+    assert rows % bm == 0 and rows % bn == 0, f"total_rows ({rows}) must be divisible by 128"
+    num_q_blks = rows // bm
+    num_k_blks = rows // bn
+
+    dst = out.view(heads, rows, dim) if out is not None else torch.empty((heads, rows, dim), dtype=torch.bfloat16, device=device)
+    sv = sinks.float().contiguous()
+    text_len_i64 = text_length.reshape(1).to(torch.int64)
+    has_vid_tail = v_min is not None and v_max is not None and v_active is not None and v_min < v_max
+    if v_max is not None and v_active is not None and (has_vid_tail or ref_max > 0):
+        v_act_t = v_active.reshape(1).to(torch.int64)
+        v_max_int = int(v_max)
+        ref_end_int = v_max_int + int(ref_max)
+    else:
+        v_act_t = torch.full((1,), int(va_len), dtype=torch.int64, device=device)
+        v_max_int = int(va_len)
+        ref_end_int = int(va_len)
+
+    if ref_max > 0 and ref_active is not None:
+        ref_act_t = ref_active.reshape(1).to(torch.int64)
+    else:
+        ref_act_t = torch.zeros((1,), dtype=torch.int64, device=device)
+
+    v8_bytes = groups * num_k_blks * dim * bn
+    if v8_work_buf is not None and v8_work_buf.numel() * v8_work_buf.element_size() >= v8_bytes:
+        v8_t = v8_work_buf.view(torch.uint8)[:v8_bytes].view(torch.float8_e4m3fn).view(groups, num_k_blks, dim, bn)
+    else:
+        v8_t = torch.empty((groups, num_k_blks, dim, bn), dtype=torch.float8_e4m3fn, device=device)
+
+    active_limit = min(rows, va_len + max_text_len)
+    v_scale = compute_v_per_channel_scale(v_head, active_limit, head_first=True)
+
+    with torch.cuda.device(device):
+        _quant_v_per_channel_fp8_t_kernel[(num_k_blks, groups)](
+            v_head,
+            v8_t,
+            v_scale,
+            rows,
+            v_head.stride(1),
+            v_head.stride(0),
+            D=dim,
+            BN=bn,
+            num_warps=4,
+        )
+        _sage_fp8_prequant_sinks_kernel[(num_q_blks, heads)](
+            q8,
+            k8,
+            v8_t,
+            q_scale.contiguous(),
+            k_scale.contiguous(),
+            v_scale,
+            k_mean.contiguous(),
+            sv,
+            dst,
+            v_act_t,
+            ref_act_t,
+            text_len_i64,
+            rows,
+            v_max_int,
+            ref_end_int,
+            int(va_len),
+            num_q_blks,
+            num_k_blks,
+            q8.stride(0),
+            q8.stride(1),
+            k8.stride(0),
+            k8.stride(1),
+            dst.stride(1),
+            dst.stride(0),
+            SM_SCALE=scale,
+            PER_KV=per_kv,
+            D=dim,
+            BM=bm,
+            BN=bn,
+            num_warps=8,
+            num_stages=3,
+        )
+    return dst
+
+
 def attention_with_sinks_graph_safe(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1283,10 +1737,10 @@ def attention_with_sinks_graph_safe(
     k_scale = torch.empty((groups, num_k_blks), dtype=torch.float32, device=device)
     q_shift = torch.empty((heads, q_spad), dtype=torch.float32, device=device)
 
-    # K-smoothing channel mean over guaranteed-active prefix [0 : prefix_for_mean] (exact via sink shift).
-    k_mean = k[:prefix_for_mean].float().mean(dim=0).contiguous()  # [G, D] FP32
+    # Zero-copy K-smoothing channel mean & V per-channel scale over active tokens.
+    k_mean = (k[:prefix_for_mean].sum(dim=0, dtype=torch.float32) / float(prefix_for_mean)).contiguous()  # [G, D] FP32
     active_limit = min(rows, va_len + max_text_len)
-    v_scale = (v[:active_limit].abs().amax(dim=0).float() / 448.0).clamp(min=1e-12).contiguous()  # [G, D] FP32
+    v_scale = compute_v_per_channel_scale(v, active_limit, head_first=False)  # [G, D] FP32
 
     with torch.cuda.device(device):
         _quant_block_q_fp8_with_shift_kernel[(num_q_blks, heads)](
@@ -1969,17 +2423,55 @@ def _fused_moe_router_topk8_kernel(
     Bias,
     OutIds,
     OutProbs,
+    V_ACT_PTR,
+    REF_ACT_PTR,
+    TEXT_LEN_PTR,
     M,
+    ROW_OFFSET,
+    V_MAX,
+    REF_END,
+    VA_LEN,
+    HAS_MASK: tl.constexpr,
     ROUTE_SCALE: tl.constexpr,
     K: tl.constexpr,
     E: tl.constexpr,
     BM: tl.constexpr,
     BK: tl.constexpr,
 ):
-    """Fused zero-HBM-logits MoE router: `X[M, 512] @ W[256, 512].T -> sigmoid + bias + topk(8) + L1-norm`."""
+    """Fused zero-HBM-logits MoE router with active-row skipping (`ids=-1, probs=0.0` for inactive padding rows)."""
     pid_m = tl.program_id(0)
     rm = pid_m * BM + tl.arange(0, BM)
     m_mask = rm < M
+    out_ids_base = OutIds + rm.to(tl.int64) * 8
+    out_probs_base = OutProbs + rm.to(tl.int64) * 8
+
+    if HAS_MASK:
+        v_act = tl.load(V_ACT_PTR).to(tl.int32)
+        ref_act = tl.load(REF_ACT_PTR).to(tl.int32)
+        text_len = tl.load(TEXT_LEN_PTR).to(tl.int32)
+        ref_valid_end = V_MAX + ref_act
+        valid_end = VA_LEN + text_len
+        tile_start = ROW_OFFSET + pid_m * BM
+        tile_end = tile_start + BM
+        tile_has_active = (
+            (tile_start < v_act)
+            | ((ref_act > 0) & (tile_end > V_MAX) & (tile_start < ref_valid_end))
+            | ((tile_end > REF_END) & (tile_start < valid_end))
+        )
+        if not tile_has_active:
+            neg1 = tl.full((BM,), -1, dtype=tl.int32)
+            zeros = tl.zeros((BM,), dtype=tl.float32)
+            for k in tl.static_range(8):
+                tl.store(out_ids_base + k, neg1, mask=m_mask)
+                tl.store(out_probs_base + k, zeros, mask=m_mask)
+            return
+        gr = ROW_OFFSET + rm
+        row_active = (
+            (gr < v_act)
+            | ((gr >= V_MAX) & (gr < ref_valid_end))
+            | ((gr >= REF_END) & (gr < valid_end))
+        )
+
     re = tl.arange(0, E)
 
     acc = tl.zeros((BM, E), dtype=tl.float32)
@@ -2002,11 +2494,10 @@ def _fused_moe_router_topk8_kernel(
     p5 = tl.zeros((BM,), dtype=tl.float32)
     p6 = tl.zeros((BM,), dtype=tl.float32)
     p7 = tl.zeros((BM,), dtype=tl.float32)
-    out_ids_base = OutIds + rm.to(tl.int64) * 8
-    out_probs_base = OutProbs + rm.to(tl.int64) * 8
     for k in tl.static_range(8):
         idx = tl.argmax(cur, axis=1)
-        tl.store(out_ids_base + k, idx.to(tl.int32), mask=m_mask)
+        idx_i32 = tl.where(row_active, idx.to(tl.int32), -1) if HAS_MASK else idx.to(tl.int32)
+        tl.store(out_ids_base + k, idx_i32, mask=m_mask)
         hit = re[None, :] == idx[:, None]
         sc_k = tl.sum(tl.where(hit, scores, 0.0), axis=1)
         sum_p += sc_k
@@ -2029,6 +2520,8 @@ def _fused_moe_router_topk8_kernel(
         cur = tl.where(hit, float("-inf"), cur)
 
     inv_norm = ROUTE_SCALE / tl.maximum(sum_p, 1e-12)
+    if HAS_MASK:
+        inv_norm = tl.where(row_active, inv_norm, 0.0)
     tl.store(out_probs_base + 0, p0 * inv_norm, mask=m_mask)
     tl.store(out_probs_base + 1, p1 * inv_norm, mask=m_mask)
     tl.store(out_probs_base + 2, p2 * inv_norm, mask=m_mask)
@@ -2045,12 +2538,28 @@ def fused_moe_router_topk8(
     expert_bias: torch.Tensor,
     *,
     route_scale: float = 5.16,
+    active_bounds: tuple[int, torch.Tensor, int, torch.Tensor, int, int, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused zero-HBM-logits MoE routing: `[M, 512]` BF16 -> `(ids[M, 8] int32, probs[M, 8] FP32)`."""
+    """Fused zero-HBM-logits MoE routing with optional active-row masking (`ids=-1, probs=0.0` on padding rows)."""
     m, k = x.shape
     e = int(gate_weight.shape[0])
     ids = torch.empty((m, 8), dtype=torch.int32, device=x.device)
     probs = torch.empty((m, 8), dtype=torch.float32, device=x.device)
+    has_mask = active_bounds is not None
+    if has_mask:
+        assert active_bounds is not None
+        row_offset, v_act_t, v_max_i, ref_act_t, ref_end_i, va_len_i, text_len_t = active_bounds
+        v_act_ptr = v_act_t.reshape(1).to(torch.int64)
+        ref_act_ptr = ref_act_t.reshape(1).to(torch.int64)
+        text_len_ptr = text_len_t.reshape(1).to(torch.int64)
+    else:
+        row_offset = 0
+        v_max_i = 0
+        ref_end_i = 0
+        va_len_i = 0
+        v_act_ptr = ids
+        ref_act_ptr = ids
+        text_len_ptr = ids
     bm = 32
     with torch.cuda.device(x.device):
         _fused_moe_router_topk8_kernel[(triton.cdiv(m, bm),)](
@@ -2059,7 +2568,15 @@ def fused_moe_router_topk8(
             expert_bias.contiguous(),
             ids,
             probs,
+            v_act_ptr,
+            ref_act_ptr,
+            text_len_ptr,
             m,
+            int(row_offset),
+            int(v_max_i),
+            int(ref_end_i),
+            int(va_len_i),
+            HAS_MASK=has_mask,
             ROUTE_SCALE=float(route_scale),
             K=k,
             E=e,

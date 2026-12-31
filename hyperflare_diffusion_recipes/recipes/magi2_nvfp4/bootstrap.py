@@ -98,6 +98,7 @@ from .recipe import (
     REF_VIDEO_MIN_FRAMES,
     REF_VIDEO_MIN_PIXELS,
     TEXT_EMBED_DIM,
+    TIER0_MAX_TEXT_TOKENS,
     UNIVERSAL_AUDIO_MAX,
     UNIVERSAL_TIER1_PROFILE_12P5FPS,
     UNIVERSAL_TIER1_PROFILE_25FPS,
@@ -662,9 +663,14 @@ class _Magi2DenoiseForward(nn.Module):
         extra_kwargs: dict[str, Any] = {}
         if self.is_universal:
             extra_kwargs["video_frames"] = self.exec_buffers.video_frames[:1]
+        prompt_embeds_in = (
+            prompt_embeds
+            if self.is_universal or self.denoiser.max_text_tokens >= self.prompt_shape[0]
+            else prompt_embeds[:, : self.denoiser.max_text_tokens].contiguous()
+        )
         next_latents = self.denoiser(
             current_latents,
-            prompt_embeds,
+            prompt_embeds_in,
             step_index,
             text_length=text_length.reshape(1),
             image_width=self.exec_buffers.image_width[:1],
@@ -679,7 +685,7 @@ class _Magi2DenoiseForward(nn.Module):
             has_first_frame=has_ff.reshape(1),
             **extra_kwargs,
         )
-        del current_latents, prompt_embeds, ref_latents, ref_items, ff_latent
+        del current_latents, prompt_embeds, prompt_embeds_in, ref_latents, ref_items, ff_latent
 
         next_step = (step_index + 1).reshape(1, 1).to(torch.int32)
         if self.is_universal or self.patch_tokens == self.max_patch_tokens:
@@ -904,8 +910,8 @@ def prepare_rank(
     drop_idx = compute_magi2_drop_idx(dirs["text_encoder"])
     marker_ids = compute_magi2_marker_ids(dirs["text_encoder"])
 
-    # Encode buckets span up to MAX_INPUT_TEXT_TOKENS (4096) to hold arbitrary image/video ViT tokens + prompt,
-    # while the extracted prompt suffix stored in `state_pool` stays `params.max_text_tokens` (512).
+    # Encode buckets span up to MAX_INPUT_TEXT_TOKENS (16,384, matching upstream MAGI-2 MAX_PROMPT_TOKENS)
+    # and the extracted prompt suffix stored in `state_pool` supports full `params.max_text_tokens` (16,384).
     text_buckets = tuple(b for b in ENCODE_TEXT_BUCKETS if b >= max(256, drop_idx + 1))
     if not text_buckets or text_buckets[-1] < MAX_INPUT_TEXT_TOKENS:
         text_buckets = tuple(sorted({*text_buckets, MAX_INPUT_TEXT_TOKENS}))
@@ -1074,7 +1080,7 @@ def prepare_rank(
             seconds=rep_s,
             fps=rep_fps,
             steps=params.steps,
-            max_text_tokens=params.max_text_tokens,
+            max_text_tokens=min(params.max_text_tokens, TIER0_MAX_TEXT_TOKENS),
             device=torch_device,
             v_min=v_min,
             v_max=v_max,
@@ -1381,16 +1387,25 @@ def prepare_rank(
     with torch.no_grad(), torch.cuda.device(torch_device):
         # Prime every unique b12x DMA plan shape across denoise, vision, and encode.
         # Synchronize & release transient allocations per shape so large `lr` buffers never pile up in the transient pool!
+        with load_ctx():
+            with torch.cuda.stream(stream):
+                _ = comm.all_reduce(torch.zeros((8, 128), dtype=torch.float32, device=torch_device))
+            stream.synchronize()
         for lr in sorted({d.local_rows for d in all_denoisers}):
             with load_ctx():
                 with torch.cuda.stream(stream):
-                    _q = torch.zeros((lr, 64, 128), dtype=torch.bfloat16, device=torch_device)
-                    _q = comm.seq_to_head(_q)
-                    _q = comm.head_to_seq(_q)
-                    del _q
-                    _kv = torch.zeros((lr, 16, 128), dtype=torch.bfloat16, device=torch_device)
-                    _kv = comm.seq_to_head(_kv)
+                    _q8 = torch.zeros((lr, 64, 64), dtype=torch.bfloat16, device=torch_device)
+                    _q8 = comm.seq_to_head(_q8, head_first=True)
+                    del _q8
+                    _q_out = torch.zeros((16, lr * world_size, 128), dtype=torch.bfloat16, device=torch_device)
+                    _q_out = comm.head_to_seq(_q_out, head_first=True)
+                    del _q_out
+                    _kv = torch.zeros((lr, 8, 192), dtype=torch.bfloat16, device=torch_device)
+                    _kv = comm.seq_to_head(_kv, head_first=True)
                     del _kv
+                    _sc = torch.zeros((lr // 128, 72), dtype=torch.float32, device=torch_device)
+                    _sc = comm.all_gather_rows(_sc)
+                    del _sc
                     _m = torch.zeros((lr, 16, 512), dtype=torch.bfloat16, device=torch_device)
                     _m = comm.seq_to_head(_m, head_first=True)
                     _m = comm.head_to_seq(_m, head_first=True)
@@ -1461,7 +1476,7 @@ def prepare_rank(
 
         total_graphs = len(capture_order)
         max_local_rows = max((d.local_rows for d in all_denoisers), default=0)
-        denoise_prime_bytes = max_local_rows * (4 * HIDDEN_SIZE + 2 * 8192) * 2 + int(3.15 * (1 << 30))
+        denoise_prime_bytes = max_local_rows * (4 * HIDDEN_SIZE + 2 * 8192) * 2 + int(2.25 * (1 << 30))
         max_hw = max((v.width * v.height for v in variants), default=0)
         decode_prime_bytes = int(6.5 * (1 << 30)) if max_hw >= 720 * 960 else int(3.5 * (1 << 30))
         prime_bytes = ((max(denoise_prime_bytes, decode_prime_bytes) + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
@@ -1588,7 +1603,7 @@ def prepare_rank(
         ),
         iteration_bounds=iter_bounds,
     )
-    identity_payload = f"mesmertech/MAGI-2-NVFP4:ref-v2-csf60s:{params.steps}:" + ",".join(
+    identity_payload = f"mesmertech/MAGI-2-NVFP4:ref-v3-csf60s-16k-opt:{params.steps}:" + ",".join(
         f"{v.label}:{v.patch_tokens}" for v in variants
     )
     resolved_identity = hashlib.sha256(identity_payload.encode("utf-8")).hexdigest()

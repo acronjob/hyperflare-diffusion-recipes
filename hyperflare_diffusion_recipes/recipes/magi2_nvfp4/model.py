@@ -27,6 +27,7 @@ import torch.nn.functional as F
 
 from .kernels import (
     attention_with_sinks_graph_safe,
+    attention_with_sinks_prequant_qk,
     attn_sigmoid_gate_fp8_triton,
     bf16_f32_linear_triton,
     build_moe_tile_table,
@@ -43,6 +44,8 @@ from .kernels import (
     nvfp4_grouped_mm,
     qk_norm_rope_into,
     quant_bf16_to_fp8_rowwise,
+    quant_k_smooth_fp8_local_for_a2a,
+    quant_q_fp8_local_for_a2a,
     rgb_f32_to_bt709_nv12_u8,
     rms_norm_2d_fp8_triton,
     rms_norm_2d_triton,
@@ -121,6 +124,10 @@ class Magi2CommTP4:
         self.world_size = world_size
         self.max_bytes = max_bytes
         self.plans: dict[tuple[str, tuple[int, ...], torch.dtype], Any] = {}
+        self.comm_stream: Optional[torch.cuda.Stream] = None
+        self._ev_a: Optional[torch.cuda.Event] = None
+        self._ev_b: Optional[torch.cuda.Event] = None
+        self._dma_scratch: Optional[torch.Tensor] = None
 
     def register_plans(
         self,
@@ -133,6 +140,10 @@ class Magi2CommTP4:
         """Build and prepare all `b12x` PCIe DMA plans needed for vision, encode, and denoise graphs."""
         import b12x
         import b12x.comm.pcie as pcie
+
+        self.comm_stream = torch.cuda.Stream(device=device)
+        self._ev_a = torch.cuda.Event()
+        self._ev_b = torch.cuda.Event()
 
         requests: list[Any] = []
         seen: set[tuple[str, tuple[int, ...], torch.dtype]] = set()
@@ -155,21 +166,35 @@ class Magi2CommTP4:
             )
 
         for bucket in text_buckets:
-            add_plan("ar", (1, int(bucket), TEXT_IN_CHANNELS), torch.bfloat16)
+            b = int(bucket)
+            while b * TEXT_IN_CHANNELS * 2 > self.max_bytes and b % 2 == 0:
+                b //= 2
+            add_plan("ar", (1, b, TEXT_IN_CHANNELS), torch.bfloat16)
 
         for cap in vision_patch_caps:
             add_plan("ar", (int(cap), 1152), torch.bfloat16)
             add_plan("ar", (int(cap) // 4, TEXT_IN_CHANNELS), torch.bfloat16)
             add_plan("ar", (int(cap), VIDEO_LATENT_CHANNELS), torch.bfloat16)
 
+        if local_rows_list:
+            # Global K-mean reduction across 4 ranks for pre-DMA K-smoothed FP8 transport (4 KiB).
+            add_plan("ar", (NUM_HEADS_KV, HEAD_DIM), torch.float32)
+
         for local_rows in local_rows_list:
             ws = self.world_size
-            # Q: [local_rows, 64, 128] -> chunked [ws, chunk, 16, 128] BF16
+            # BF16 Attention output head_to_seq: [16, total_rows, 128] -> [ws, chunk, 16, 128] BF16
             q_chunks = self._a2a_chunks(local_rows, (NUM_HEADS_Q // ws) * HEAD_DIM, 2)
             add_plan("a2a", (ws, local_rows // q_chunks, NUM_HEADS_Q // ws, HEAD_DIM), torch.bfloat16)
-            # Combined K+V: [local_rows, 16, 128] -> [ws, chunk, 4, 128] BF16 (saves 40 PCIe DMA syncs/step)
-            kv_chunks = self._a2a_chunks(local_rows, (2 * NUM_HEADS_KV // ws) * HEAD_DIM, 2)
-            add_plan("a2a", (ws, local_rows // kv_chunks, 2 * NUM_HEADS_KV // ws, HEAD_DIM), torch.bfloat16)
+            # Pre-quantized FP8 Q seq_to_head packed as BF16: [local_rows, 64, 64] -> [ws, chunk, 16, 64] BF16 (50% traffic!)
+            q8_chunks = self._a2a_chunks(local_rows, (NUM_HEADS_Q // ws) * (HEAD_DIM // 2), 2)
+            add_plan("a2a", (ws, local_rows // q8_chunks, NUM_HEADS_Q // ws, HEAD_DIM // 2), torch.bfloat16)
+            # Packed FP8 K + BF16 V seq_to_head: [local_rows, 8, 192] -> [ws, chunk, 2, 192] BF16 (25% less KV traffic!)
+            kv_pack_dim = HEAD_DIM // 2 + HEAD_DIM
+            kv_chunks = self._a2a_chunks(local_rows, (NUM_HEADS_KV // ws) * kv_pack_dim, 2)
+            add_plan("a2a", (ws, local_rows // kv_chunks, NUM_HEADS_KV // ws, kv_pack_dim), torch.bfloat16)
+            # Combined Q/K block-128 FP8 scales all_gather: [local_rows // 128, 72] FP32
+            if local_rows % 128 == 0:
+                add_plan("ag", (ws, local_rows // 128, NUM_HEADS_Q + NUM_HEADS_KV), torch.float32)
             # MoE heads: [local_rows, 16, 512] -> [ws, chunk, 4, 512] BF16
             moe_d = MOE_SPLIT_MERGE_INTERMEDIATE // MOE_NUM_HEADS
             moe_chunks = self._a2a_chunks(local_rows, (MOE_NUM_HEADS // ws) * moe_d, 2)
@@ -192,8 +217,23 @@ class Magi2CommTP4:
         return chunks
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
-        plan = self.plans[_plan_key("ar", tuple(x.shape), x.dtype)]
-        return self.runtime.all_reduce(x.contiguous(), plan=plan)
+        key = _plan_key("ar", tuple(x.shape), x.dtype)
+        plan = self.plans.get(key)
+        if plan is not None:
+            return self.runtime.all_reduce(x.contiguous(), plan=plan)
+        if x.ndim == 3 and x.shape[0] == 1:
+            chunks = 2
+            while x.shape[1] % chunks == 0:
+                c_len = x.shape[1] // chunks
+                c_plan = self.plans.get(_plan_key("ar", (1, c_len, x.shape[2]), x.dtype))
+                if c_plan is not None:
+                    out = torch.empty_like(x)
+                    for i in range(chunks):
+                        s0, s1 = i * c_len, (i + 1) * c_len
+                        out[:, s0:s1].copy_(self.runtime.all_reduce(x[:, s0:s1].contiguous(), plan=c_plan))
+                    return out
+                chunks *= 2
+        raise KeyError(f"No registered b12x all_reduce plan for {key}")
 
     def seq_to_head(
         self, x: torch.Tensor, *, out: Optional[torch.Tensor] = None, head_first: bool = False
@@ -205,21 +245,31 @@ class Magi2CommTP4:
         chunks = self._a2a_chunks(local_rows, local_heads * dim, x.element_size())
         chunk_rows = local_rows // chunks
         plan = self.plans[_plan_key("a2a", (ws, chunk_rows, local_heads, dim), x.dtype)]
+        nbytes = ws * chunk_rows * local_heads * dim * x.element_size()
+        scratch = (
+            self._dma_scratch[:nbytes].view(x.dtype).view(ws, chunk_rows, local_heads, dim)
+            if (self._dma_scratch is not None and nbytes <= self._dma_scratch.numel())
+            else None
+        )
         if chunks == 1:
-            send = x.view(local_rows, ws, local_heads, dim).transpose(0, 1).contiguous()
-            recv = self.runtime.all_to_all(send, plan=plan)  # [ws, local_rows, local_heads, dim]
+            if scratch is not None:
+                scratch.copy_(x.view(local_rows, ws, local_heads, dim).transpose(0, 1))
+                recv = self.runtime.all_to_all(scratch, out=scratch, plan=plan)
+            else:
+                send = x.view(local_rows, ws, local_heads, dim).transpose(0, 1).contiguous()
+                recv = self.runtime.all_to_all(send, plan=plan)  # [ws, local_rows, local_heads, dim]
             if head_first:
-                arranged = recv.permute(2, 0, 1, 3).reshape(local_heads, ws * local_rows, dim)
+                arranged = recv.permute(2, 0, 1, 3)
                 if out is not None:
-                    dst = out.view(local_heads, ws * local_rows, dim)
+                    dst = out.view(local_heads, ws, local_rows, dim)
                     dst.copy_(arranged)
-                    return dst
-                return arranged.contiguous()
+                    return dst.view(local_heads, ws * local_rows, dim)
+                return arranged.reshape(local_heads, ws * local_rows, dim).contiguous()
             if out is not None:
                 dst = out.view(ws * local_rows, local_heads, dim)
                 dst.copy_(recv.reshape(ws * local_rows, local_heads, dim))
                 return dst
-            return recv.reshape(ws * local_rows, local_heads, dim)
+            return recv.reshape(ws * local_rows, local_heads, dim).clone() if scratch is not None else recv.reshape(ws * local_rows, local_heads, dim)
         if head_first:
             dst_4d = (
                 out.view(local_heads, ws, local_rows, dim)
@@ -229,8 +279,12 @@ class Magi2CommTP4:
             for c in range(chunks):
                 s0 = c * chunk_rows
                 s1 = s0 + chunk_rows
-                send = x[s0:s1].view(chunk_rows, ws, local_heads, dim).transpose(0, 1).contiguous()
-                recv = self.runtime.all_to_all(send, plan=plan)
+                if scratch is not None:
+                    scratch.copy_(x[s0:s1].view(chunk_rows, ws, local_heads, dim).transpose(0, 1))
+                    recv = self.runtime.all_to_all(scratch, out=scratch, plan=plan)
+                else:
+                    send = x[s0:s1].view(chunk_rows, ws, local_heads, dim).transpose(0, 1).contiguous()
+                    recv = self.runtime.all_to_all(send, plan=plan)
                 dst_4d[:, :, s0:s1].copy_(recv.permute(2, 0, 1, 3))
             return dst_4d.view(local_heads, ws * local_rows, dim)
         dst_4d = (
@@ -241,8 +295,12 @@ class Magi2CommTP4:
         for c in range(chunks):
             s0 = c * chunk_rows
             s1 = s0 + chunk_rows
-            send = x[s0:s1].view(chunk_rows, ws, local_heads, dim).transpose(0, 1).contiguous()
-            recv = self.runtime.all_to_all(send, plan=plan)
+            if scratch is not None:
+                scratch.copy_(x[s0:s1].view(chunk_rows, ws, local_heads, dim).transpose(0, 1))
+                recv = self.runtime.all_to_all(scratch, out=scratch, plan=plan)
+            else:
+                send = x[s0:s1].view(chunk_rows, ws, local_heads, dim).transpose(0, 1).contiguous()
+                recv = self.runtime.all_to_all(send, plan=plan)
             dst_4d[:, s0:s1].copy_(recv)
         return dst_4d.view(ws * local_rows, local_heads, dim)
 
@@ -257,50 +315,78 @@ class Magi2CommTP4:
             chunks = self._a2a_chunks(local_rows, local_heads * dim, x.element_size())
             chunk_rows = local_rows // chunks
             plan = self.plans[_plan_key("a2a", (ws, chunk_rows, local_heads, dim), x.dtype)]
+            nbytes = ws * chunk_rows * local_heads * dim * x.element_size()
+            scratch = (
+                self._dma_scratch[:nbytes].view(x.dtype).view(ws, chunk_rows, local_heads, dim)
+                if (self._dma_scratch is not None and nbytes <= self._dma_scratch.numel())
+                else None
+            )
             xv = x.view(local_heads, ws, local_rows, dim)
             if chunks == 1:
-                recv = self.runtime.all_to_all(xv.permute(1, 2, 0, 3).contiguous(), plan=plan)
+                if scratch is not None:
+                    scratch.copy_(xv.permute(1, 2, 0, 3))
+                    recv = self.runtime.all_to_all(scratch, out=scratch, plan=plan)
+                else:
+                    recv = self.runtime.all_to_all(xv.permute(1, 2, 0, 3).contiguous(), plan=plan)
                 if out is not None:
-                    dst = out.view(local_rows, ws * local_heads, dim)
-                    dst.copy_(recv.transpose(0, 1).reshape(local_rows, ws * local_heads, dim))
-                    return dst
+                    dst = out.view(local_rows, ws, local_heads, dim)
+                    dst.copy_(recv.transpose(0, 1))
+                    return dst.view(local_rows, ws * local_heads, dim)
                 return recv.transpose(0, 1).reshape(local_rows, ws * local_heads, dim).contiguous()
             dst = (
-                out.view(local_rows, ws * local_heads, dim)
+                out.view(local_rows, ws, local_heads, dim)
                 if out is not None
-                else x.new_empty((local_rows, ws * local_heads, dim))
+                else x.new_empty((local_rows, ws, local_heads, dim))
             )
             for c in range(chunks):
                 s0 = c * chunk_rows
                 s1 = s0 + chunk_rows
-                recv = self.runtime.all_to_all(xv[:, :, s0:s1].permute(1, 2, 0, 3).contiguous(), plan=plan)
-                dst[s0:s1].copy_(recv.transpose(0, 1).reshape(chunk_rows, ws * local_heads, dim))
-            return dst
+                if scratch is not None:
+                    scratch.copy_(xv[:, :, s0:s1].permute(1, 2, 0, 3))
+                    recv = self.runtime.all_to_all(scratch, out=scratch, plan=plan)
+                else:
+                    recv = self.runtime.all_to_all(xv[:, :, s0:s1].permute(1, 2, 0, 3).contiguous(), plan=plan)
+                dst[s0:s1].copy_(recv.transpose(0, 1))
+            return dst.view(local_rows, ws * local_heads, dim)
 
         total_rows, local_heads, dim = x.shape
         local_rows = total_rows // ws
         chunks = self._a2a_chunks(local_rows, local_heads * dim, x.element_size())
         chunk_rows = local_rows // chunks
         plan = self.plans[_plan_key("a2a", (ws, chunk_rows, local_heads, dim), x.dtype)]
+        nbytes = ws * chunk_rows * local_heads * dim * x.element_size()
+        scratch = (
+            self._dma_scratch[:nbytes].view(x.dtype).view(ws, chunk_rows, local_heads, dim)
+            if (self._dma_scratch is not None and nbytes <= self._dma_scratch.numel())
+            else None
+        )
         xv = x.view(ws, local_rows, local_heads, dim)
         if chunks == 1:
-            recv = self.runtime.all_to_all(xv.contiguous(), plan=plan)
+            if scratch is not None:
+                scratch.copy_(xv)
+                recv = self.runtime.all_to_all(scratch, out=scratch, plan=plan)
+            else:
+                recv = self.runtime.all_to_all(xv.contiguous(), plan=plan)
             if out is not None:
-                dst = out.view(local_rows, ws * local_heads, dim)
-                dst.copy_(recv.transpose(0, 1).reshape(local_rows, ws * local_heads, dim))
-                return dst
+                dst = out.view(local_rows, ws, local_heads, dim)
+                dst.copy_(recv.transpose(0, 1))
+                return dst.view(local_rows, ws * local_heads, dim)
             return recv.transpose(0, 1).reshape(local_rows, ws * local_heads, dim).contiguous()
         dst = (
-            out.view(local_rows, ws * local_heads, dim)
+            out.view(local_rows, ws, local_heads, dim)
             if out is not None
-            else x.new_empty((local_rows, ws * local_heads, dim))
+            else x.new_empty((local_rows, ws, local_heads, dim))
         )
         for c in range(chunks):
             s0 = c * chunk_rows
             s1 = s0 + chunk_rows
-            recv = self.runtime.all_to_all(xv[:, s0:s1].contiguous(), plan=plan)
-            dst[s0:s1].copy_(recv.transpose(0, 1).reshape(chunk_rows, ws * local_heads, dim))
-        return dst
+            if scratch is not None:
+                scratch.copy_(xv[:, s0:s1])
+                recv = self.runtime.all_to_all(scratch, out=scratch, plan=plan)
+            else:
+                recv = self.runtime.all_to_all(xv[:, s0:s1].contiguous(), plan=plan)
+            dst[s0:s1].copy_(recv.transpose(0, 1))
+        return dst.view(local_rows, ws * local_heads, dim)
 
     def all_gather_rows(self, x: torch.Tensor) -> torch.Tensor:
         """`[local_rows, C]` -> `[world_size * local_rows, C]`."""
@@ -637,43 +723,134 @@ class Magi2AttentionTP4(nn.Module):
                     off += n
         del x
 
-        # 3. Ulysses all-to-all (`buf_a -> buf_b`) + combined KV all-to-all (1 DMA sync instead of 2)
-        #    + in-place FMA-folded SageFP8 sink-attention on `buf_b` + `buf_b -> buf_a`.
-        q_dst = None if work_bufs is None else work_bufs[1]
-        out_dst = None if work_bufs is None else work_bufs[0]
-        q = comm.seq_to_head(q, out=q_dst)
+        # 3. Pre-DMA FP8 Q & K quantization + overlapped PCIe DMA all-to-all (50% less Q traffic,
+        #    25% less KV traffic, zero HBM QShift, zero FP32 k_mean copy) + SM120 SageFP8 sink-attention.
         ws = self.world_size
         local_kv = self.num_heads_kv // ws
-        kv_pack = torch.cat(
-            (k.view(rows, ws, local_kv, self.head_dim), v.view(rows, ws, local_kv, self.head_dim)), dim=2
-        ).reshape(rows, 2 * self.num_heads_kv, self.head_dim)
-        del k, v
-        kv_head = comm.seq_to_head(kv_pack)  # [total_rows, 2 * local_kv, head_dim]
-        del kv_pack
-        k_head = kv_head[:, :local_kv]
-        v_head = kv_head[:, local_kv:]
         hs0 = self.rank * self.local_q
+        kv0 = self.rank * local_kv
         sinks = self.sinks[hs0 : hs0 + self.local_q]
-        q = attention_with_sinks_graph_safe(
-            q,
-            k_head,
-            v_head,
-            sinks,
-            va_len=ctx.va_len,
-            max_text_len=ctx.max_text_len,
-            text_length=text_length,
-            v_min=ctx.v_min if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
-            v_max=ctx.v_max if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
-            v_active=v_active,
-            ref_max=ctx.ref_max,
-            ref_active=ref_active,
-            chunk_rows=32768,
-            inplace=True,
-            work_buf=out_dst,
+        use_prequant_fp8 = (
+            rows % 128 == 0
+            and work_bufs is not None
+            and _plan_key("ar", (self.num_heads_kv, self.head_dim), torch.float32) in comm.plans
+            and _plan_key("ag", (ws, rows // 128, self.num_heads_q + self.num_heads_kv), torch.float32) in comm.plans
         )
-        del k_head, v_head, kv_head
-        out = comm.head_to_seq(q, out=out_dst)
-        del q
+        if use_prequant_fp8:
+            assert work_bufs is not None
+            # Global K-mean over guaranteed-active video prefix (zero FP32 copy + 4 KiB all-reduce).
+            if ctx.v_min > 0:
+                prefix_for_mean = min(int(ctx.v_min), int(ctx.total_rows))
+            else:
+                prefix_for_mean = max(1, min(16384, int(ctx.v_max if ctx.v_max > 0 else ctx.va_len)))
+            p0 = max(ctx.local_start, 0)
+            p1 = min(ctx.local_end, prefix_for_mean)
+            if p1 > p0:
+                k_sum_local = k[p0 - ctx.local_start : p1 - ctx.local_start].sum(dim=0, dtype=torch.float32).contiguous()
+            else:
+                k_sum_local = torch.zeros((self.num_heads_kv, self.head_dim), dtype=torch.float32, device=k.device)
+            k_mean_all = comm.all_reduce(k_sum_local) / float(prefix_for_mean)  # [8, 128] FP32
+            k_mean_local = k_mean_all[kv0 : kv0 + local_kv].contiguous()  # [2, 128] FP32
+            del k_sum_local
+
+            # Split `work_bufs[1]` into two disjoint halves: half0 holds local FP8 Q, half1 holds head-major FP8 Q.
+            half_elems = rows * (self.q_size // 2)
+            q8_local_dst = (
+                work_bufs[1][:half_elems]
+                .view(torch.float8_e4m3fn)
+                .view(rows, self.num_heads_q, self.head_dim)
+            )
+            q8_head_dst = work_bufs[1][half_elems : 2 * half_elems]
+            q8_local, q_scale_local = quant_q_fp8_local_for_a2a(q, out_q8=q8_local_dst)
+            del q  # `work_bufs[0]` is now 100% free!
+
+            # Launch FP8 Q `seq_to_head` on `comm_stream` concurrently with K quantization & KV/scale packing on `main_stream`.
+            q8_send_bf16 = q8_local.view(torch.bfloat16).view(rows, self.num_heads_q, self.head_dim // 2)
+            if comm.comm_stream is not None and comm._ev_a is not None and comm._ev_b is not None:
+                main_stream = torch.cuda.current_stream(k.device)
+                comm._ev_a.record(main_stream)
+                with torch.cuda.stream(comm.comm_stream):
+                    comm.comm_stream.wait_event(comm._ev_a)
+                    q8_head_bf16 = comm.seq_to_head(q8_send_bf16, out=q8_head_dst, head_first=True)
+                    comm._ev_b.record(comm.comm_stream)
+                k8_local, k_scale_local = quant_k_smooth_fp8_local_for_a2a(k, k_mean_all)
+                kv_pack = torch.cat((k8_local.view(torch.bfloat16), v), dim=-1).contiguous()  # [rows, 8, 192] BF16
+                qk_scales_local = torch.cat((q_scale_local, k_scale_local), dim=-1).contiguous()  # [rows//128, 72] FP32
+                del k, v, k8_local, q_scale_local, k_scale_local, k_mean_all
+                main_stream.wait_event(comm._ev_b)
+            else:
+                q8_head_bf16 = comm.seq_to_head(q8_send_bf16, out=q8_head_dst, head_first=True)
+                k8_local, k_scale_local = quant_k_smooth_fp8_local_for_a2a(k, k_mean_all)
+                kv_pack = torch.cat((k8_local.view(torch.bfloat16), v), dim=-1).contiguous()
+                qk_scales_local = torch.cat((q_scale_local, k_scale_local), dim=-1).contiguous()
+                del k, v, k8_local, q_scale_local, k_scale_local, k_mean_all
+            del q8_local, q8_send_bf16  # `work_bufs[1][:half_elems]` is now free for `v8_t`!
+
+            kv_head = comm.seq_to_head(kv_pack, head_first=True)  # [2, total_rows, 192] BF16
+            del kv_pack
+            scales_all = comm.all_gather_rows(qk_scales_local)  # [total_blks, 72] FP32
+            del qk_scales_local
+            q_scale_h = scales_all[:, hs0 : hs0 + self.local_q].t().contiguous()
+            k_scale_h = scales_all[:, self.num_heads_q + kv0 : self.num_heads_q + kv0 + local_kv].t().contiguous()
+            del scales_all
+
+            q8_h = q8_head_bf16.view(torch.float8_e4m3fn).view(self.local_q, ctx.total_rows, self.head_dim)
+            k8_h = kv_head.view(torch.float8_e4m3fn)[:, :, : self.head_dim]  # strided view, zero copy!
+            v_h = kv_head[:, :, self.head_dim // 2 :]  # [2, total_rows, 128] BF16 strided view, zero copy!
+            attn_out = attention_with_sinks_prequant_qk(
+                q8_h,
+                k8_h,
+                v_h,
+                q_scale_h,
+                k_scale_h,
+                k_mean_local,
+                sinks,
+                va_len=ctx.va_len,
+                max_text_len=ctx.max_text_len,
+                text_length=text_length,
+                v_min=ctx.v_min if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
+                v_max=ctx.v_max if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
+                v_active=v_active,
+                ref_max=ctx.ref_max,
+                ref_active=ref_active,
+                out=work_bufs[0],
+                v8_work_buf=work_bufs[1][:half_elems],
+            )
+            del q8_h, k8_h, v_h, kv_head, q8_head_bf16, q_scale_h, k_scale_h, k_mean_local
+            out = comm.head_to_seq(attn_out, out=work_bufs[1], head_first=True)
+            del attn_out
+        else:
+            q_dst = None if work_bufs is None else work_bufs[1]
+            out_dst = None if work_bufs is None else work_bufs[0]
+            q = comm.seq_to_head(q, out=q_dst)
+            kv_pack = torch.cat(
+                (k.view(rows, ws, local_kv, self.head_dim), v.view(rows, ws, local_kv, self.head_dim)), dim=2
+            ).reshape(rows, 2 * self.num_heads_kv, self.head_dim)
+            del k, v
+            kv_head = comm.seq_to_head(kv_pack)  # [total_rows, 2 * local_kv, head_dim]
+            del kv_pack
+            k_head = kv_head[:, :local_kv]
+            v_head = kv_head[:, local_kv:]
+            q = attention_with_sinks_graph_safe(
+                q,
+                k_head,
+                v_head,
+                sinks,
+                va_len=ctx.va_len,
+                max_text_len=ctx.max_text_len,
+                text_length=text_length,
+                v_min=ctx.v_min if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
+                v_max=ctx.v_max if (ctx.v_max > ctx.v_min or ctx.ref_max > 0) else None,
+                v_active=v_active,
+                ref_max=ctx.ref_max,
+                ref_active=ref_active,
+                chunk_rows=32768,
+                inplace=True,
+                work_buf=out_dst,
+            )
+            del k_head, v_head, kv_head
+            out = comm.head_to_seq(q, out=out_dst)
+            del q
 
         # 4. Fused sigmoid-gate -> FP8 + SM120 FP8 output projection directly into mHC residual stream.
         proj_out = None if mhc_target is not None else torch.empty((rows, HIDDEN_SIZE), dtype=out.dtype, device=out.device)
@@ -1009,6 +1186,7 @@ class Magi2MultiHeadMoETP4(nn.Module):
         moe_runtime: Optional[tuple[Any, torch.Tensor, int]] = None,
         head_first: bool = False,
         seq_out_buf: Optional[torch.Tensor] = None,
+        active_mask_info: Optional[tuple[torch.Tensor, int, torch.Tensor, int, int, torch.Tensor]] = None,
     ) -> torch.Tensor:
         e = self.num_experts
         if moe_runtime is not None:
@@ -1050,8 +1228,13 @@ class Magi2MultiHeadMoETP4(nn.Module):
                     for s0 in range(0, total_s, row_chunk):
                         s1 = min(total_s, s0 + row_chunk)
                         x_c = heads[h, s0:s1]
+                        bounds = (s0, *active_mask_info) if active_mask_info is not None else None
                         ids_i32, probs_f32 = fused_moe_router_topk8(
-                            x_c, gate_h, ebias_h, route_scale=self.route_scale
+                            x_c,
+                            gate_h,
+                            ebias_h,
+                            route_scale=self.route_scale,
+                            active_bounds=bounds,
                         )
                         launch_sm120_moe(
                             a=x_c,
@@ -1238,14 +1421,54 @@ class Magi2MoELayerTP4(nn.Module):
         mhc_target: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         work_bufs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         moe_runtime: Optional[tuple[Any, torch.Tensor, int]] = None,
+        v_active: Optional[torch.Tensor] = None,
+        ref_active: Optional[torch.Tensor] = None,
+        text_length: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         x8, sx = x8_box.pop()
         rows = x8.shape[0]
         chunk = 16384
+        use_head_first = moe_runtime is not None
+        heads_dst = None if work_bufs is None else work_bufs[1]
+        out_dst = None if work_bufs is None else work_bufs[0]
+        can_overlap = (
+            use_head_first
+            and work_bufs is not None
+            and comm.comm_stream is not None
+            and comm._ev_a is not None
+            and comm._ev_b is not None
+            and x8.data_ptr() != work_bufs[1].data_ptr()
+        )
 
-        # 1. Compute shared + modality-specific expert outputs in a SINGLE chunked loop using
-        #    shared `(x8, sx)` and fold `shared + modality` into `mhc_post_4_inplace` ONCE
-        #    (cuts 4-stream `s` HBM traffic from 3x to 2x with +0 B extra peak VRAM!).
+        # 1. When 2-stream overlap is enabled (`x8` is disjoint from `work_bufs[1]`), compute
+        #    `split_linear` first (`x8 -> buf_a`) and fire `comm.seq_to_head(buf_a -> buf_b)` on
+        #    `comm.comm_stream` concurrently with `shared + modality + mhc_post_4_inplace` on `main_stream`!
+        split_x: Optional[torch.Tensor] = None
+        heads: Optional[torch.Tensor] = None
+        if can_overlap:
+            assert work_bufs is not None and comm.comm_stream is not None and comm._ev_a is not None and comm._ev_b is not None
+            w8_split, sw_split = unpack_nvfp4_to_fp8_rowwise(
+                self.split_linear.weight, self.split_linear.weight_scale, self.split_linear.weight_scale_2
+            )
+            split_x = work_bufs[0].view(rows, self.split_linear.out_features)
+            for c0 in range(0, rows, chunk):
+                c1 = min(rows, c0 + chunk)
+                fp8_scaled_mm(x8[c0:c1], sx[c0:c1], w8_split, sw_split, out=split_x[c0:c1])
+            del w8_split, sw_split
+            main_stream = torch.cuda.current_stream(x8.device)
+            comm._ev_a.record(main_stream)
+            with torch.cuda.stream(comm.comm_stream):
+                comm.comm_stream.wait_event(comm._ev_a)
+                heads = comm.seq_to_head(
+                    split_x.view(rows, self.moe_mlp.num_heads, self.moe_mlp.d_head),
+                    out=heads_dst,
+                    head_first=True,
+                )
+                comm._ev_b.record(comm.comm_stream)
+
+        # 2. Compute shared + modality-specific expert outputs in a SINGLE chunked loop using
+        #    `(x8, sx)` and fold `shared + modality` into `mhc_post_4_inplace` ONCE
+        #    (runs 100% concurrently with `split_x` PCIe DMA on `comm_stream`!).
         acc = None if mhc_target is not None else torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=x8.device)
         w8_sgu, sw_sgu = unpack_nvfp4_to_fp8_rowwise(
             self.shared_gate_up_proj.weight,
@@ -1292,31 +1515,46 @@ class Magi2MoELayerTP4(nn.Module):
                 off += n
         del w8_sgu, sw_sgu, w8_sdn, sw_sdn
 
-        # 2. Reuse the SAME `(x8, sx)` for split projection (`buf_b -> buf_a`), then zero-copy
-        #    head-major `seq_to_head` (`buf_a -> buf_b`), fused router + SM120 MoE (`buf_b -> buf_a`),
-        #    `head_to_seq` (`buf_a -> buf_b`), and FP8 merge projection into `s` / `acc`.
-        w8_split, sw_split = unpack_nvfp4_to_fp8_rowwise(
-            self.split_linear.weight, self.split_linear.weight_scale, self.split_linear.weight_scale_2
-        )
-        split_x = (
-            work_bufs[0].view(rows, self.split_linear.out_features)
-            if work_bufs is not None
-            else torch.empty((rows, self.split_linear.out_features), dtype=torch.bfloat16, device=x8.device)
-        )
-        for c0 in range(0, rows, chunk):
-            c1 = min(rows, c0 + chunk)
-            fp8_scaled_mm(x8[c0:c1], sx[c0:c1], w8_split, sw_split, out=split_x[c0:c1])
-        del w8_split, sw_split, x8, sx
+        if can_overlap:
+            assert comm._ev_b is not None and heads is not None
+            del x8, sx
+            torch.cuda.current_stream(heads.device).wait_event(comm._ev_b)
+            del split_x
+        else:
+            w8_split, sw_split = unpack_nvfp4_to_fp8_rowwise(
+                self.split_linear.weight, self.split_linear.weight_scale, self.split_linear.weight_scale_2
+            )
+            split_x = (
+                work_bufs[0].view(rows, self.split_linear.out_features)
+                if work_bufs is not None
+                else torch.empty((rows, self.split_linear.out_features), dtype=torch.bfloat16, device=x8.device)
+            )
+            for c0 in range(0, rows, chunk):
+                c1 = min(rows, c0 + chunk)
+                fp8_scaled_mm(x8[c0:c1], sx[c0:c1], w8_split, sw_split, out=split_x[c0:c1])
+            del w8_split, sw_split, x8, sx
+            heads = comm.seq_to_head(
+                split_x.view(rows, self.moe_mlp.num_heads, self.moe_mlp.d_head),
+                out=heads_dst,
+                head_first=use_head_first,
+            )
+            del split_x
 
-        use_head_first = moe_runtime is not None
-        heads_dst = None if work_bufs is None else work_bufs[1]
-        out_dst = None if work_bufs is None else work_bufs[0]
-        heads = comm.seq_to_head(
-            split_x.view(rows, self.moe_mlp.num_heads, self.moe_mlp.d_head),
-            out=heads_dst,
-            head_first=use_head_first,
-        )
-        del split_x
+        active_mask_info: Optional[tuple[torch.Tensor, int, torch.Tensor, int, int, torch.Tensor]] = None
+        if text_length is not None and use_head_first:
+            v_max_i = ctx.v_max if ctx.v_max > 0 else ctx.va_len
+            v_act_t = (
+                v_active
+                if v_active is not None
+                else torch.full((1,), v_max_i, dtype=torch.int64, device=heads.device)
+            )
+            ref_act_t = (
+                ref_active
+                if (ctx.ref_max > 0 and ref_active is not None)
+                else torch.zeros((1,), dtype=torch.int64, device=heads.device)
+            )
+            active_mask_info = (v_act_t, v_max_i, ref_act_t, v_max_i + ctx.ref_max, ctx.va_len, text_length)
+
         routed_mid = self.moe_mlp.forward_heads(
             heads,
             comm,
@@ -1328,6 +1566,7 @@ class Magi2MoELayerTP4(nn.Module):
             moe_runtime=moe_runtime,
             head_first=use_head_first,
             seq_out_buf=heads_dst if use_head_first else out_dst,
+            active_mask_info=active_mask_info,
         )
         del heads
         w8_merge, sw_merge = unpack_nvfp4_to_fp8_rowwise(
@@ -1463,9 +1702,11 @@ class Magi2TransformerLayerTP4(nn.Module):
         del xn_box, h_post, h_res
 
         h_post, h_res, inp = self.mhc_mlp.pre(s, ctx, out=inp_dst)
+        # Keep `x8` disjoint from `work_bufs[1]` on MoE layers so `comm.seq_to_head(split_x -> buf_b)`
+        # overlaps concurrently with `shared_mlp + modality_mlp + mhc_post_4_inplace` on `main_stream`.
         x8_dst = (
             None
-            if work_bufs is None
+            if (work_bufs is None or (self.is_moe and comm.comm_stream is not None))
             else work_bufs[1].view(torch.uint8)[: rows * HIDDEN_SIZE].view(torch.float8_e4m3fn).view(rows, HIDDEN_SIZE)
         )
         x8_sx = self.mlp.pre_norm.forward_fp8(inp, ctx.sizes, out8=x8_dst)
@@ -1483,6 +1724,9 @@ class Magi2TransformerLayerTP4(nn.Module):
                 mhc_target=(s, h_post, h_res),
                 work_bufs=work_bufs,
                 moe_runtime=moe_runtime,
+                v_active=v_active,
+                ref_active=ref_active,
+                text_length=text_length,
             )
             del x8_box
         else:
@@ -2114,11 +2358,15 @@ class Magi2VideoAudioDenoiser(nn.Module):
         hidden[:, :TIME_CHANNEL_DIM].copy_(time_features.to(hidden.dtype))
         del local_x, local_text, raw_t, time_features
 
-        # Allocate two reusable ping-pong workspace buffers `[local_rows * 8192]` BF16 shared across all 40 layers.
+        # Allocate two reusable ping-pong workspace buffers `[local_rows * 8192]` BF16 plus ONE
+        # reusable `max_bytes` (128 MiB) in-place DMA scratch buffer on `main_stream` (eliminates
+        # all `comm_stream` caching-allocator segments -> saves ~1.8 GiB VRAM across 126 graphs!).
         work_elems = ctx.local_rows * (NUM_HEADS_Q * HEAD_DIM)
         buf_a = torch.empty((work_elems,), dtype=hidden.dtype, device=device)
         buf_b = torch.empty((work_elems,), dtype=hidden.dtype, device=device)
         work_bufs = (buf_a, buf_b)
+        dma_scratch = torch.empty((self.comm.max_bytes,), dtype=torch.uint8, device=device)
+        self.comm._dma_scratch = dma_scratch
 
         from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import allocate_sm120_moe_workspace
 
@@ -2157,7 +2405,7 @@ class Magi2VideoAudioDenoiser(nn.Module):
                 hidden,
                 local_rope,
                 ctx,
-                text_length,
+                text_len_clamped,
                 self.comm,
                 self.moe_tile_table,
                 self.moe_total_tiles,
@@ -2167,7 +2415,8 @@ class Magi2VideoAudioDenoiser(nn.Module):
                 work_bufs=work_bufs,
                 moe_runtime=moe_runtime,
             )
-        del local_rope, work_bufs, buf_a, buf_b, moe_runtime, moe_ws, csf_s1, csf_s2, csf_dummy_ids
+        self.comm._dma_scratch = None
+        del local_rope, work_bufs, buf_a, buf_b, dma_scratch, moe_runtime, moe_ws, csf_s1, csf_s2, csf_dummy_ids
 
         local_out = self.transformer.post_adapter(hidden, ctx.sizes)
         del hidden
@@ -2497,6 +2746,8 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         buf_a = torch.empty((work_elems,), dtype=hidden.dtype, device=device)
         buf_b = torch.empty((work_elems,), dtype=hidden.dtype, device=device)
         work_bufs = (buf_a, buf_b)
+        dma_scratch = torch.empty((self.comm.max_bytes,), dtype=torch.uint8, device=device)
+        self.comm._dma_scratch = dma_scratch
 
         from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import allocate_sm120_moe_workspace
 
@@ -2532,7 +2783,7 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
                 hidden,
                 local_rope,
                 ctx,
-                text_length,
+                text_len_clamped,
                 self.comm,
                 self.moe_tile_table,
                 self.moe_total_tiles,
@@ -2542,7 +2793,8 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
                 work_bufs=work_bufs,
                 moe_runtime=moe_runtime,
             )
-        del local_rope, work_bufs, buf_a, buf_b, moe_runtime, moe_ws, csf_s1, csf_s2, csf_dummy_ids
+        self.comm._dma_scratch = None
+        del local_rope, work_bufs, buf_a, buf_b, dma_scratch, moe_runtime, moe_ws, csf_s1, csf_s2, csf_dummy_ids
 
         local_out = self.transformer.post_adapter(hidden, ctx.sizes)
         del hidden

@@ -104,7 +104,6 @@ class _TP4Attention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        causal_mask: torch.Tensor,
         all_reduce_fn: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
@@ -119,7 +118,10 @@ class _TP4Attention(nn.Module):
         if self.num_kv_groups > 1:
             k = k.repeat_interleave(self.num_kv_groups, dim=1)
             v = v.repeat_interleave(self.num_kv_groups, dim=1)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=causal_mask, scale=self.scaling)
+        # Strictly causal SDPA: every valid query i < valid_len only attends to j <= i < valid_len,
+        # so padding tokens >= valid_len can never influence valid outputs (eliminates the 512 MiB
+        # [1, 1, 16384, 16384] explicit mask and dispatches to native Flash/cuDNN causal SDPA).
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.scaling)
         out = out.transpose(1, 2).reshape(bsz, seq_len, -1).contiguous()
         out = out * torch.sigmoid(gate)
         return all_reduce_fn(self.o_proj(out))
@@ -236,7 +238,6 @@ class _TP4DecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        causal_mask: torch.Tensor,
         token_mask: torch.Tensor,
         cu_seqlens: torch.Tensor,
         all_reduce_fn: Callable[[torch.Tensor], torch.Tensor],
@@ -244,7 +245,7 @@ class _TP4DecoderLayer(nn.Module):
         residual = hidden_states
         normed = self.input_layernorm(hidden_states)
         if self.self_attn is not None:
-            attn_out = self.self_attn(normed, position_embeddings, causal_mask, all_reduce_fn)
+            attn_out = self.self_attn(normed, position_embeddings, all_reduce_fn)
         else:
             attn_out = self.linear_attn(normed, token_mask, cu_seqlens, all_reduce_fn)
         hidden_states = residual + attn_out
@@ -506,18 +507,10 @@ class Magi2Qwen35TP4Encoder(nn.Module):
             mrope_pos = default_mrope
         position_embeddings = self.rotary_emb(hidden, mrope_pos)
 
-        # Graph-safe causal + valid-token attention mask
+        # Graph-safe valid-token mask for Gated DeltaNet (full attention uses exact `is_causal=True`).
         valid_len = text_length.reshape(1).to(torch.long)
         valid_tok = pos < valid_len  # [T]
         token_mask = valid_tok.view(1, seq_len, 1).to(hidden.dtype)
-        tril = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
-        key_ok = valid_tok.unsqueeze(0) | (pos.unsqueeze(0) == 0)
-        mask_bool = tril & key_ok
-        causal_mask = torch.where(
-            mask_bool,
-            torch.zeros((), dtype=hidden.dtype, device=device),
-            torch.full((), torch.finfo(hidden.dtype).min, dtype=hidden.dtype, device=device),
-        ).view(1, 1, seq_len, seq_len)
 
         if cu_seqlens is None:
             cu_seqlens = torch.stack(
@@ -528,7 +521,7 @@ class Magi2Qwen35TP4Encoder(nn.Module):
             )
 
         for layer in self.layers:
-            hidden = layer(hidden, position_embeddings, causal_mask, token_mask, cu_seqlens, self.all_reduce_fn)
+            hidden = layer(hidden, position_embeddings, token_mask, cu_seqlens, self.all_reduce_fn)
 
         # Dynamically locate the end of `User Prompt:` + newline delimiter (robust even if prompt starts with `\n`).
         if self.marker_len > 0 and seq_len >= self.marker_len:
