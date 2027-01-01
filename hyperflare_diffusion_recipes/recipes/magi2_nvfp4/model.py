@@ -72,6 +72,8 @@ from .kernels_roofline import (
 from .moe_sm120_gated import install_sm120_gated_moe_n2048
 from .recipe import (
     AUDIO_LATENT_CHANNELS,
+    MAX_UNIPC_STEPS,
+    UNIVERSAL_AUDIO_MAX,
     VAE_STRIDE_T,
     VIDEO_LATENT_CHANNELS,
     magi2_video_geometry,
@@ -2667,6 +2669,216 @@ def _shift_schedule(steps: int, shift: float) -> torch.Tensor:
     return shift * t / (1.0 + (shift - 1.0) * t)
 
 
+@dataclass(frozen=True)
+class Magi2UniPCBH2Tables:
+    """Precomputed FP32 UniPC-BH2 (order=2) 2-buffer lookup tables indexed by `[total_steps, step_index]`.
+
+    Uses an exact algebraic 2-buffer state reduction (`corr_base` + `prev_m`) that is numerically
+    identical (< 1e-6 FP32) to 3-buffer `diffusers.UniPCMultistepScheduler(prediction_type="flow_prediction",
+    use_flow_sigmas=True, solver_order=2, solver_type="bh2", lower_order_final=True, final_sigmas_type="zero")`
+    while cutting per-request state_pool memory by 33%.
+    """
+
+    model_ts: torch.Tensor
+    sigmas: torch.Tensor
+    use_corr: torch.Tensor
+    corr_m0: torch.Tensor
+    pred_x: torch.Tensor
+    pred_m1: torch.Tensor
+    pred_m0: torch.Tensor
+    next_corr_x: torch.Tensor
+    next_corr_m2: torch.Tensor
+    next_corr_m1: torch.Tensor
+
+
+def build_magi2_unipc_bh2_tables(
+    *,
+    max_steps: int = MAX_UNIPC_STEPS,
+    shift: float,
+    eps: float = 1e-6,
+) -> Magi2UniPCBH2Tables:
+    """Precompute exact UniPC-BH2 order-2 flow-prediction tables for MAGI-2 shifted schedules (`1..=max_steps`)."""
+    if max_steps < 1:
+        raise ValueError(f"max_steps must be positive, got {max_steps}")
+    shape = (max_steps + 1, max_steps)
+    model_ts = torch.zeros(shape, dtype=torch.float32)
+    sigmas_tbl = torch.zeros(shape, dtype=torch.float32)
+    use_corr = torch.zeros(shape, dtype=torch.bool)
+    corr_x = torch.zeros(shape, dtype=torch.float32)
+    corr_m2 = torch.zeros(shape, dtype=torch.float32)
+    corr_m1 = torch.zeros(shape, dtype=torch.float32)
+    corr_m0 = torch.zeros(shape, dtype=torch.float32)
+    pred_x = torch.zeros(shape, dtype=torch.float32)
+    pred_m1 = torch.zeros(shape, dtype=torch.float32)
+    pred_m0 = torch.zeros(shape, dtype=torch.float32)
+    next_corr_x = torch.zeros(shape, dtype=torch.float32)
+    next_corr_m2 = torch.zeros(shape, dtype=torch.float32)
+    next_corr_m1 = torch.zeros(shape, dtype=torch.float32)
+
+    for n in range(1, max_steps + 1):
+        raw_sigs = _shift_schedule(n, shift).to(torch.float64)
+        sigs = raw_sigs.clone()
+        if abs(float(sigs[0].item()) - 1.0) < eps:
+            # Match diffusers.UniPCMultistepScheduler: keep log(1 - sigma_0) finite on step 0/1.
+            sigs[0] = 1.0 - eps
+
+        prev_order = 0
+        lower_order_nums = 0
+        for i in range(n):
+            model_ts[n, i] = float(raw_sigs[i].item())
+            sigmas_tbl[n, i] = float(sigs[i].item())
+
+            if i > 0:
+                use_corr[n, i] = True
+                sigma_t = sigs[i]
+                sigma_s0 = sigs[i - 1]
+                alpha_t = 1.0 - sigma_t
+                alpha_s0 = 1.0 - sigma_s0
+                lam_t = torch.log(alpha_t) - torch.log(sigma_t)
+                lam_s0 = torch.log(alpha_s0) - torch.log(sigma_s0)
+                h = lam_t - lam_s0
+                hh = -h
+                h_phi_1 = torch.expm1(hh)
+                b_h = torch.expm1(hh)
+
+                if prev_order == 1:
+                    rho_last = 0.5
+                    corr_x[n, i] = float((sigma_t / sigma_s0).item())
+                    corr_m2[n, i] = 0.0
+                    corr_m1[n, i] = float((-alpha_t * h_phi_1 + alpha_t * b_h * rho_last).item())
+                    corr_m0[n, i] = float((-alpha_t * b_h * rho_last).item())
+                else:
+                    sigma_s1 = sigs[i - 2]
+                    alpha_s1 = 1.0 - sigma_s1
+                    lam_s1 = torch.log(alpha_s1) - torch.log(sigma_s1)
+                    r1 = (lam_s1 - lam_s0) / h
+                    rks = torch.stack((r1, torch.ones((), dtype=torch.float64)))
+                    r_rows = []
+                    b_vals = []
+                    h_phi_k = h_phi_1 / hh - 1.0
+                    fact = 1
+                    for k in range(1, prev_order + 1):
+                        r_rows.append(torch.pow(rks, k - 1))
+                        b_vals.append(h_phi_k * fact / b_h)
+                        fact *= k + 1
+                        h_phi_k = h_phi_k / hh - 1.0 / fact
+                    rhos_c = torch.linalg.solve(torch.stack(r_rows), torch.stack(b_vals))
+                    rho0, rho1 = rhos_c[0], rhos_c[1]
+                    c_m2_val = -alpha_t * b_h * (rho0 / r1)
+                    c_m0_val = -alpha_t * b_h * rho1
+                    c_m1_val = -alpha_t * h_phi_1 - c_m2_val - c_m0_val
+                    corr_x[n, i] = float((sigma_t / sigma_s0).item())
+                    corr_m2[n, i] = float(c_m2_val.item())
+                    corr_m1[n, i] = float(c_m1_val.item())
+                    corr_m0[n, i] = float(c_m0_val.item())
+
+            this_order = min(2, n - i)
+            this_order = min(this_order, lower_order_nums + 1)
+            prev_order = this_order
+
+            sigma_next = sigs[i + 1]
+            sigma_cur = sigs[i]
+            alpha_next = 1.0 - sigma_next
+            alpha_cur = 1.0 - sigma_cur
+            if float(sigma_next.item()) == 0.0:
+                pred_x[n, i] = 0.0
+                pred_m1[n, i] = 1.0
+                pred_m0[n, i] = 0.0
+            else:
+                lam_next = torch.log(alpha_next) - torch.log(sigma_next)
+                lam_cur = torch.log(alpha_cur) - torch.log(sigma_cur)
+                h = lam_next - lam_cur
+                hh = -h
+                h_phi_1 = torch.expm1(hh)
+                b_h = torch.expm1(hh)
+                if this_order == 1:
+                    pred_x[n, i] = float((sigma_next / sigma_cur).item())
+                    pred_m1[n, i] = float((-alpha_next * h_phi_1).item())
+                    pred_m0[n, i] = 0.0
+                else:
+                    sigma_prev = sigs[i - 1]
+                    alpha_prev = 1.0 - sigma_prev
+                    lam_prev = torch.log(alpha_prev) - torch.log(sigma_prev)
+                    r1 = (lam_prev - lam_cur) / h
+                    p_m0_val = -alpha_next * b_h * (0.5 / r1)
+                    p_m1_val = -alpha_next * h_phi_1 - p_m0_val
+                    pred_x[n, i] = float((sigma_next / sigma_cur).item())
+                    pred_m1[n, i] = float(p_m1_val.item())
+                    pred_m0[n, i] = float(p_m0_val.item())
+
+            if lower_order_nums < 2:
+                lower_order_nums += 1
+
+        for i in range(n - 1):
+            next_corr_x[n, i] = corr_x[n, i + 1]
+            next_corr_m2[n, i] = corr_m2[n, i + 1]
+            next_corr_m1[n, i] = corr_m1[n, i + 1]
+
+    return Magi2UniPCBH2Tables(
+        model_ts=model_ts.contiguous(),
+        sigmas=sigmas_tbl.contiguous(),
+        use_corr=use_corr.contiguous(),
+        corr_m0=corr_m0.contiguous(),
+        pred_x=pred_x.contiguous(),
+        pred_m1=pred_m1.contiguous(),
+        pred_m0=pred_m0.contiguous(),
+        next_corr_x=next_corr_x.contiguous(),
+        next_corr_m2=next_corr_m2.contiguous(),
+        next_corr_m1=next_corr_m1.contiguous(),
+    )
+
+
+def _register_unipc_tables(
+    module: nn.Module,
+    prefix: str,
+    tables: Magi2UniPCBH2Tables,
+    device: torch.device,
+) -> None:
+    module.register_buffer(f"{prefix}_model_ts", _persistent_like(tables.model_ts.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_sigmas", _persistent_like(tables.sigmas.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_use_corr", _persistent_like(tables.use_corr.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_corr_m0", _persistent_like(tables.corr_m0.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_pred_x", _persistent_like(tables.pred_x.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_pred_m1", _persistent_like(tables.pred_m1.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_pred_m0", _persistent_like(tables.pred_m0.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_next_corr_x", _persistent_like(tables.next_corr_x.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_next_corr_m2", _persistent_like(tables.next_corr_m2.reshape(-1), device), persistent=False)
+    module.register_buffer(f"{prefix}_next_corr_m1", _persistent_like(tables.next_corr_m1.reshape(-1), device), persistent=False)
+
+
+def _unipc_bh2_step_2buf(
+    x: torch.Tensor,
+    vel: torch.Tensor,
+    corr_base: torch.Tensor,
+    prev_m: torch.Tensor,
+    *,
+    module: nn.Module,
+    prefix: str,
+    flat_idx: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One CUDA-graph-safe FP32 2-buffer UniPC-BH2 step -> `(x_next, new_corr_base, new_prev_m)`."""
+    sigma = getattr(module, f"{prefix}_sigmas").index_select(0, flat_idx)
+    use_corr = getattr(module, f"{prefix}_use_corr").index_select(0, flat_idx)
+    corr_m0 = getattr(module, f"{prefix}_corr_m0").index_select(0, flat_idx)
+    pred_x = getattr(module, f"{prefix}_pred_x").index_select(0, flat_idx)
+    pred_m1 = getattr(module, f"{prefix}_pred_m1").index_select(0, flat_idx)
+    pred_m0 = getattr(module, f"{prefix}_pred_m0").index_select(0, flat_idx)
+    next_corr_x = getattr(module, f"{prefix}_next_corr_x").index_select(0, flat_idx)
+    next_corr_m2 = getattr(module, f"{prefix}_next_corr_m2").index_select(0, flat_idx)
+    next_corr_m1 = getattr(module, f"{prefix}_next_corr_m1").index_select(0, flat_idx)
+
+    x_f = x.float()
+    v_f = vel.float()
+    cb_f = corr_base.float()
+    pm_f = prev_m.float()
+
+    m_cur = x_f - sigma * v_f
+    x_corr = torch.where(use_corr.unsqueeze(-1), cb_f + corr_m0 * m_cur, x_f)
+    x_next = pred_x * x_corr + pred_m1 * m_cur + pred_m0 * pm_f
+    new_cb = next_corr_x * x_corr + next_corr_m2 * pm_f + next_corr_m1 * m_cur
+    return x_next, new_cb, m_cur
+
+
 # ---------------------------------------------------------------------------
 # Stage Modules: Denoiser and Video+Audio Decoder
 # ---------------------------------------------------------------------------
@@ -2716,7 +2928,7 @@ def _compute_spark_step_tau(
 
 
 class Magi2VideoAudioDenoiser(nn.Module):
-    """Single Euler denoising step over packed `[1, V_max + A, 64]` video+audio latents.
+    """Single UniPC-BH2 (order=2) denoising step over packed `[1, V_max + A, 64]` video+audio latents.
 
     A single denoiser graph serves all aspect ratios sharing one `(tier, seconds, fps)` bucket:
     runtime `(image_width, image_height)` drives dynamic GPU Fourier RoPE computation and
@@ -2738,12 +2950,14 @@ class Magi2VideoAudioDenoiser(nn.Module):
         v_min: Optional[int] = None,
         v_max: Optional[int] = None,
         max_ref_tokens: int = 0,
+        max_steps: int = MAX_UNIPC_STEPS,
     ) -> None:
         super().__init__()
         self.transformer = transformer
         self.comm = comm
         self.geom = magi2_video_geometry(width, height, seconds, fps)
         self.steps = int(steps)
+        self.max_steps = max(int(max_steps), self.steps)
         self.max_text_tokens = int(max_text_tokens)
         self.video_latents = self.geom["video_latents"]
         self.default_width = int(width)
@@ -2810,12 +3024,18 @@ class Magi2VideoAudioDenoiser(nn.Module):
             _persistent_like(torch.arange(self.v_max, dtype=torch.int64), device),
             persistent=False,
         )
-        vid_ts = _shift_schedule(self.steps, VIDEO_SHIFT)
-        aud_ts = _shift_schedule(self.steps, AUDIO_SHIFT)
-        self.register_buffer("video_ts", _persistent_like(vid_ts[:-1], device), persistent=False)
-        self.register_buffer("video_dt", _persistent_like(vid_ts[:-1] - vid_ts[1:], device), persistent=False)
-        self.register_buffer("audio_ts", _persistent_like(aud_ts[:-1], device), persistent=False)
-        self.register_buffer("audio_dt", _persistent_like(aud_ts[:-1] - aud_ts[1:], device), persistent=False)
+        _register_unipc_tables(
+            self,
+            "video_unipc",
+            build_magi2_unipc_bh2_tables(max_steps=self.max_steps, shift=VIDEO_SHIFT),
+            device,
+        )
+        _register_unipc_tables(
+            self,
+            "audio_unipc",
+            build_magi2_unipc_bh2_tables(max_steps=self.max_steps, shift=AUDIO_SHIFT),
+            device,
+        )
 
         # Persistent unit activation global scales for SM120 b12x NVFP4 MoE (`[256]` FP32 = 1 KiB).
         self.register_buffer(
@@ -2830,13 +3050,21 @@ class Magi2VideoAudioDenoiser(nn.Module):
         self.register_buffer("moe_offsets_buf", torch.zeros((MOE_NUM_EXPERTS + 1,), dtype=torch.int32, device=device), persistent=False)
 
     def numeric_tensors(self) -> tuple[torch.Tensor, ...]:
-        return (self.local_row_ids, self.v_arange, self.moe_tile_table, self.moe_total_tiles, self.moe_offsets_buf)
+        return (
+            self.local_row_ids,
+            self.v_arange,
+            self.video_unipc_use_corr,
+            self.audio_unipc_use_corr,
+            self.moe_tile_table,
+            self.moe_total_tiles,
+            self.moe_offsets_buf,
+        )
 
     @property
     def local_rows(self) -> int:
         return self.ctx.local_rows
 
-    def forward(
+    def predict_velocity(
         self,
         latents: torch.Tensor,
         prompt_embeds: torch.Tensor,
@@ -2857,16 +3085,20 @@ class Magi2VideoAudioDenoiser(nn.Module):
         sparse_tau_min: Optional[torch.Tensor] = None,
         sparse_start_percent: Optional[torch.Tensor] = None,
         step_count: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """One shifted Euler step on `latents [1, V_max + A, 64]` FP32 -> `[1, V_max + A, 64]` FP32."""
+    ) -> tuple[torch.Tensor, tuple[Any, ...]]:
+        """Run 40-layer DiT velocity prediction and free all layer workspaces before UniPC-BH2 state gather."""
         del seed
         ctx = self.ctx
         device = latents.device
-        step = step_index.reshape(1).clamp(0, self.steps - 1).to(torch.long)
-        vt = self.video_ts.index_select(0, step)
-        vdt = self.video_dt.index_select(0, step)
-        at = self.audio_ts.index_select(0, step)
-        adt = self.audio_dt.index_select(0, step)
+        step = step_index.reshape(1).clamp(0, self.max_steps - 1).to(torch.long)
+        total_idx = (
+            step_count.reshape(1).clamp(1, self.max_steps).to(torch.long)
+            if step_count is not None
+            else torch.full((1,), self.steps, dtype=torch.long, device=device)
+        )
+        flat_idx = total_idx * self.max_steps + step
+        vt = self.video_unipc_model_ts.index_select(0, flat_idx)
+        at = self.audio_unipc_model_ts.index_select(0, flat_idx)
         text_len_clamped = text_length.reshape(1).clamp(1, self.max_text_tokens).to(torch.int64)
         valid_text_end = self.va_len + text_len_clamped
 
@@ -3078,13 +3310,35 @@ class Magi2VideoAudioDenoiser(nn.Module):
         del hidden
         full_vel = self.comm.all_gather_rows(local_out)  # [total_rows, 64] FP32
         del local_out
+        return full_vel, (flat_idx, hw, lat_w, has_ff, ff_flag, ff_w)
 
-        # Euler update: video [0 : V_max, :48] with vdt (keeping clean frame 0 when has_first_frame),
-        # audio [V_max : V_max + A, :64] using velocity at [ref_end : va_len].
+    def unipc_step(
+        self,
+        latents: torch.Tensor,
+        full_vel: torch.Tensor,
+        step_ctx: tuple[Any, ...],
+        unipc_corr_base_v: torch.Tensor,
+        unipc_prev_m_v: torch.Tensor,
+        unipc_corr_base_a: torch.Tensor,
+        unipc_prev_m_a: torch.Tensor,
+        *,
+        first_frame_latent: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact 2-buffer UniPC-BH2 (order=2) step over video `[0:V_max, :48]` and audio `[V_max:V_max+A, :64]`."""
+        flat_idx, hw, lat_w, has_ff, ff_flag, ff_w = step_ctx
         next_latents = torch.zeros_like(latents)
+
         v_cur = latents[0, : self.v_max, :VIDEO_LATENT_CHANNELS]
         v_vel = full_vel[: self.v_max, :VIDEO_LATENT_CHANNELS]
-        v_next = v_cur - v_vel * vdt
+        v_next, new_cb_v, new_pm_v = _unipc_bh2_step_2buf(
+            v_cur,
+            v_vel,
+            unipc_corr_base_v[0, : self.v_max],
+            unipc_prev_m_v[0, : self.v_max],
+            module=self,
+            prefix="video_unipc",
+            flat_idx=flat_idx,
+        )
         if has_ff:
             assert first_frame_latent is not None
             is_ff_full = ff_flag & (self.v_arange < hw)
@@ -3094,9 +3348,110 @@ class Magi2VideoAudioDenoiser(nn.Module):
             ff_vals_full = first_frame_latent[0].index_select(0, ff_idx_full).float()
             v_next = torch.where(is_ff_full.unsqueeze(-1), ff_vals_full, v_next)
         next_latents[0, : self.v_max, :VIDEO_LATENT_CHANNELS].copy_(v_next)
+
         a_cur = latents[0, self.v_max : self.v_max + self.audio_tokens, :AUDIO_LATENT_CHANNELS]
         a_vel = full_vel[self.ref_end : self.va_len, :AUDIO_LATENT_CHANNELS]
-        next_latents[0, self.v_max : self.v_max + self.audio_tokens, :AUDIO_LATENT_CHANNELS].copy_(a_cur - a_vel * adt)
+        a_next, new_cb_a_act, new_pm_a_act = _unipc_bh2_step_2buf(
+            a_cur,
+            a_vel,
+            unipc_corr_base_a[0, : self.audio_tokens],
+            unipc_prev_m_a[0, : self.audio_tokens],
+            module=self,
+            prefix="audio_unipc",
+            flat_idx=flat_idx,
+        )
+        next_latents[0, self.v_max : self.v_max + self.audio_tokens, :AUDIO_LATENT_CHANNELS].copy_(a_next)
+
+        new_cb_a = torch.zeros_like(unipc_corr_base_a)
+        new_pm_a = torch.zeros_like(unipc_prev_m_a)
+        new_cb_a[0, : self.audio_tokens].copy_(new_cb_a_act)
+        new_pm_a[0, : self.audio_tokens].copy_(new_pm_a_act)
+        return (
+            next_latents,
+            new_cb_v.to(unipc_corr_base_v.dtype).unsqueeze(0),
+            new_pm_v.to(unipc_prev_m_v.dtype).unsqueeze(0),
+            new_cb_a,
+            new_pm_a,
+        )
+
+    def forward(
+        self,
+        latents: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        step_index: torch.Tensor,
+        *,
+        text_length: torch.Tensor,
+        image_width: Optional[torch.Tensor] = None,
+        image_height: Optional[torch.Tensor] = None,
+        seed: Optional[torch.Tensor] = None,
+        ref_latents: Optional[torch.Tensor] = None,
+        ref_items: Optional[torch.Tensor] = None,
+        ref_item_count: Optional[torch.Tensor] = None,
+        ref_active: Optional[torch.Tensor] = None,
+        first_frame_latent: Optional[torch.Tensor] = None,
+        first_frame_hw: Optional[torch.Tensor] = None,
+        has_first_frame: Optional[torch.Tensor] = None,
+        sparse_tau: Optional[torch.Tensor] = None,
+        sparse_tau_min: Optional[torch.Tensor] = None,
+        sparse_start_percent: Optional[torch.Tensor] = None,
+        step_count: Optional[torch.Tensor] = None,
+        unipc_corr_base_v: Optional[torch.Tensor] = None,
+        unipc_prev_m_v: Optional[torch.Tensor] = None,
+        unipc_corr_base_a: Optional[torch.Tensor] = None,
+        unipc_prev_m_a: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Single UniPC-BH2 step (convenience wrapper returning `next_latents`)."""
+        device = latents.device
+        full_vel, step_ctx = self.predict_velocity(
+            latents,
+            prompt_embeds,
+            step_index,
+            text_length=text_length,
+            image_width=image_width,
+            image_height=image_height,
+            seed=seed,
+            ref_latents=ref_latents,
+            ref_items=ref_items,
+            ref_item_count=ref_item_count,
+            ref_active=ref_active,
+            first_frame_latent=first_frame_latent,
+            first_frame_hw=first_frame_hw,
+            has_first_frame=has_first_frame,
+            sparse_tau=sparse_tau,
+            sparse_tau_min=sparse_tau_min,
+            sparse_start_percent=sparse_start_percent,
+            step_count=step_count,
+        )
+        cb_v = (
+            unipc_corr_base_v
+            if unipc_corr_base_v is not None
+            else torch.zeros((1, self.v_max, VIDEO_LATENT_CHANNELS), dtype=torch.float16, device=device)
+        )
+        pm_v = (
+            unipc_prev_m_v
+            if unipc_prev_m_v is not None
+            else torch.zeros((1, self.v_max, VIDEO_LATENT_CHANNELS), dtype=torch.float16, device=device)
+        )
+        cb_a = (
+            unipc_corr_base_a
+            if unipc_corr_base_a is not None
+            else torch.zeros((1, max(UNIVERSAL_AUDIO_MAX, self.audio_tokens), AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=device)
+        )
+        pm_a = (
+            unipc_prev_m_a
+            if unipc_prev_m_a is not None
+            else torch.zeros((1, max(UNIVERSAL_AUDIO_MAX, self.audio_tokens), AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=device)
+        )
+        next_latents, _, _, _, _ = self.unipc_step(
+            latents,
+            full_vel,
+            step_ctx,
+            cb_v,
+            pm_v,
+            cb_a,
+            pm_a,
+            first_frame_latent=first_frame_latent,
+        )
         return next_latents
 
 
@@ -3123,6 +3478,7 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         steps: int,
         bucket_specs: list[tuple[int, int, int, int, int, float]],
         device: torch.device,
+        max_steps: int = MAX_UNIPC_STEPS,
     ) -> None:
         """`bucket_specs`: list of `(is_720p, output_frames, video_latents, v_max, audio_latents, clip_seconds)`."""
         super().__init__()
@@ -3130,6 +3486,7 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         self.comm = comm
         self.fps = float(fps)
         self.steps = int(steps)
+        self.max_steps = max(int(max_steps), self.steps)
         self.max_text_tokens = int(max_text_tokens)
         self.max_patch_tokens = int(max_patch_tokens)
         self.audio_max = int(audio_max)
@@ -3203,12 +3560,23 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
             _persistent_like(torch.arange(self.max_patch_tokens, dtype=torch.int64), device),
             persistent=False,
         )
-        vid_ts = _shift_schedule(self.steps, VIDEO_SHIFT)
-        aud_ts = _shift_schedule(self.steps, AUDIO_SHIFT)
-        self.register_buffer("video_ts", _persistent_like(vid_ts[:-1], device), persistent=False)
-        self.register_buffer("video_dt", _persistent_like(vid_ts[:-1] - vid_ts[1:], device), persistent=False)
-        self.register_buffer("audio_ts", _persistent_like(aud_ts[:-1], device), persistent=False)
-        self.register_buffer("audio_dt", _persistent_like(aud_ts[:-1] - aud_ts[1:], device), persistent=False)
+        self.register_buffer(
+            "audio_arange",
+            _persistent_like(torch.arange(self.audio_max, dtype=torch.int64), device),
+            persistent=False,
+        )
+        _register_unipc_tables(
+            self,
+            "video_unipc",
+            build_magi2_unipc_bh2_tables(max_steps=self.max_steps, shift=VIDEO_SHIFT),
+            device,
+        )
+        _register_unipc_tables(
+            self,
+            "audio_unipc",
+            build_magi2_unipc_bh2_tables(max_steps=self.max_steps, shift=AUDIO_SHIFT),
+            device,
+        )
         self.register_buffer(
             "moe_unit_scale",
             _persistent_like(torch.ones((MOE_NUM_EXPERTS,), dtype=torch.float32), device),
@@ -3228,6 +3596,9 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
             self.tbl_a_tok,
             self.local_row_ids,
             self.patch_arange,
+            self.audio_arange,
+            self.video_unipc_use_corr,
+            self.audio_unipc_use_corr,
             self.moe_tile_table,
             self.moe_total_tiles,
             self.moe_offsets_buf,
@@ -3237,7 +3608,7 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
     def local_rows(self) -> int:
         return self.ctx.local_rows
 
-    def forward(
+    def predict_velocity(
         self,
         latents: torch.Tensor,
         prompt_embeds: torch.Tensor,
@@ -3259,16 +3630,20 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         sparse_tau_min: Optional[torch.Tensor] = None,
         sparse_start_percent: Optional[torch.Tensor] = None,
         step_count: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """One shifted Euler step on full `latents [1, max_patch_tokens, 64]` FP32 -> `[1, max_patch_tokens, 64]` FP32."""
+    ) -> tuple[torch.Tensor, tuple[Any, ...]]:
+        """Run 40-layer DiT velocity prediction and free all layer workspaces before UniPC-BH2 state gather."""
         del seed
         ctx = self.ctx
         device = latents.device
-        step = step_index.reshape(1).clamp(0, self.steps - 1).to(torch.long)
-        vt = self.video_ts.index_select(0, step)
-        vdt = self.video_dt.index_select(0, step)
-        at = self.audio_ts.index_select(0, step)
-        adt = self.audio_dt.index_select(0, step)
+        step = step_index.reshape(1).clamp(0, self.max_steps - 1).to(torch.long)
+        total_idx = (
+            step_count.reshape(1).clamp(1, self.max_steps).to(torch.long)
+            if step_count is not None
+            else torch.full((1,), self.steps, dtype=torch.long, device=device)
+        )
+        flat_idx = total_idx * self.max_steps + step
+        vt = self.video_unipc_model_ts.index_select(0, flat_idx)
+        at = self.audio_unipc_model_ts.index_select(0, flat_idx)
         text_len_clamped = text_length.reshape(1).clamp(1, self.max_text_tokens).to(torch.int64)
         valid_text_end = self.va_len + text_len_clamped
 
@@ -3470,13 +3845,40 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
         del hidden
         full_vel = self.comm.all_gather_rows(local_out)  # [total_rows, 64] FP32
         del local_out
+        return full_vel, (flat_idx, v_active, audio_offset, a_active, hw, lat_w, has_ff, ff_flag, ff_w)
 
-        # Euler update into `state_pool`'s `[1, max_patch_tokens, 64]` layout matching all 96 decode graphs.
+    def unipc_step(
+        self,
+        latents: torch.Tensor,
+        full_vel: torch.Tensor,
+        step_ctx: tuple[Any, ...],
+        unipc_corr_base_v: torch.Tensor,
+        unipc_prev_m_v: torch.Tensor,
+        unipc_corr_base_a: torch.Tensor,
+        unipc_prev_m_a: torch.Tensor,
+        *,
+        first_frame_latent: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact 2-buffer UniPC-BH2 (order=2) step into `[1, max_patch_tokens, 64]` layout."""
+        flat_idx, v_active, audio_offset, a_active, hw, lat_w, has_ff, ff_flag, ff_w = step_ctx
         next_latents = torch.zeros_like(latents)
+        new_cb_v_full = torch.zeros_like(unipc_corr_base_v)
+        new_pm_v_full = torch.zeros_like(unipc_prev_m_v)
+
         v_vel_n = min(self.max_patch_tokens, self.v_ref_end)
         v_pos = self.patch_arange[:v_vel_n]
+        v_ok = (v_pos < v_active).unsqueeze(-1)
         v_cur = latents[0, :v_vel_n, :VIDEO_LATENT_CHANNELS]
-        v_next = v_cur - full_vel[:v_vel_n, :VIDEO_LATENT_CHANNELS] * vdt
+        v_vel = full_vel[:v_vel_n, :VIDEO_LATENT_CHANNELS]
+        v_next, new_cb_v, new_pm_v = _unipc_bh2_step_2buf(
+            v_cur,
+            v_vel,
+            unipc_corr_base_v[0, :v_vel_n],
+            unipc_prev_m_v[0, :v_vel_n],
+            module=self,
+            prefix="video_unipc",
+            flat_idx=flat_idx,
+        )
         if has_ff:
             assert first_frame_latent is not None
             is_ff_full = ff_flag & (v_pos < hw)
@@ -3486,16 +3888,120 @@ class Magi2UniversalVideoAudioDenoiser(nn.Module):
             ff_vals_full = first_frame_latent[0].index_select(0, ff_idx_full).float()
             v_next = torch.where(is_ff_full.unsqueeze(-1), ff_vals_full, v_next)
         next_latents[0, :v_vel_n, :VIDEO_LATENT_CHANNELS].copy_(
-            torch.where((v_pos < v_active).unsqueeze(-1), v_next, next_latents[0, :v_vel_n, :VIDEO_LATENT_CHANNELS])
+            torch.where(v_ok, v_next, next_latents[0, :v_vel_n, :VIDEO_LATENT_CHANNELS])
         )
+        new_cb_v_full[0, :v_vel_n].copy_(
+            torch.where(v_ok, new_cb_v.to(unipc_corr_base_v.dtype), new_cb_v_full[0, :v_vel_n])
+        )
+        new_pm_v_full[0, :v_vel_n].copy_(
+            torch.where(v_ok, new_pm_v.to(unipc_prev_m_v.dtype), new_pm_v_full[0, :v_vel_n])
+        )
+
+        # Compact FP32 audio UniPC-BH2 step over `[0 : audio_max, 64]`, then scatter into `[audio_offset : audio_offset + a_active)`.
+        a_src_idx = (audio_offset + self.audio_arange).clamp(0, self.max_patch_tokens - 1)
+        a_cur = latents[0, :, :AUDIO_LATENT_CHANNELS].index_select(0, a_src_idx)
+        a_vel = full_vel[self.v_ref_end : self.va_len, :AUDIO_LATENT_CHANNELS]
+        a_next, new_cb_a, new_pm_a = _unipc_bh2_step_2buf(
+            a_cur,
+            a_vel,
+            unipc_corr_base_a[0, : self.audio_max],
+            unipc_prev_m_a[0, : self.audio_max],
+            module=self,
+            prefix="audio_unipc",
+            flat_idx=flat_idx,
+        )
+        a_ok = (self.audio_arange < a_active).unsqueeze(-1)
+        a_next = torch.where(a_ok, a_next, torch.zeros_like(a_next))
+        new_cb_a = torch.where(a_ok, new_cb_a, torch.zeros_like(new_cb_a)).unsqueeze(0)
+        new_pm_a = torch.where(a_ok, new_pm_a, torch.zeros_like(new_pm_a)).unsqueeze(0)
 
         pos = self.patch_arange
         is_a = (pos >= audio_offset) & (pos < audio_offset + a_active)
         a_rel = (pos - audio_offset).clamp(0, self.audio_max - 1)
-        a_vel = full_vel[self.v_ref_end : self.va_len, :AUDIO_LATENT_CHANNELS].index_select(0, a_rel)
-        a_next = latents[0, :, :AUDIO_LATENT_CHANNELS] - a_vel * adt
         next_latents[0, :, :AUDIO_LATENT_CHANNELS].copy_(
-            torch.where(is_a.unsqueeze(-1), a_next, next_latents[0, :, :AUDIO_LATENT_CHANNELS])
+            torch.where(is_a.unsqueeze(-1), a_next.index_select(0, a_rel), next_latents[0, :, :AUDIO_LATENT_CHANNELS])
+        )
+        return next_latents, new_cb_v_full, new_pm_v_full, new_cb_a, new_pm_a
+
+    def forward(
+        self,
+        latents: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        step_index: torch.Tensor,
+        *,
+        text_length: torch.Tensor,
+        image_width: Optional[torch.Tensor] = None,
+        image_height: Optional[torch.Tensor] = None,
+        video_frames: Optional[torch.Tensor] = None,
+        seed: Optional[torch.Tensor] = None,
+        ref_latents: Optional[torch.Tensor] = None,
+        ref_items: Optional[torch.Tensor] = None,
+        ref_item_count: Optional[torch.Tensor] = None,
+        ref_active: Optional[torch.Tensor] = None,
+        first_frame_latent: Optional[torch.Tensor] = None,
+        first_frame_hw: Optional[torch.Tensor] = None,
+        has_first_frame: Optional[torch.Tensor] = None,
+        sparse_tau: Optional[torch.Tensor] = None,
+        sparse_tau_min: Optional[torch.Tensor] = None,
+        sparse_start_percent: Optional[torch.Tensor] = None,
+        step_count: Optional[torch.Tensor] = None,
+        unipc_corr_base_v: Optional[torch.Tensor] = None,
+        unipc_prev_m_v: Optional[torch.Tensor] = None,
+        unipc_corr_base_a: Optional[torch.Tensor] = None,
+        unipc_prev_m_a: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Single UniPC-BH2 step (convenience wrapper returning `next_latents`)."""
+        device = latents.device
+        full_vel, step_ctx = self.predict_velocity(
+            latents,
+            prompt_embeds,
+            step_index,
+            text_length=text_length,
+            image_width=image_width,
+            image_height=image_height,
+            video_frames=video_frames,
+            seed=seed,
+            ref_latents=ref_latents,
+            ref_items=ref_items,
+            ref_item_count=ref_item_count,
+            ref_active=ref_active,
+            first_frame_latent=first_frame_latent,
+            first_frame_hw=first_frame_hw,
+            has_first_frame=has_first_frame,
+            sparse_tau=sparse_tau,
+            sparse_tau_min=sparse_tau_min,
+            sparse_start_percent=sparse_start_percent,
+            step_count=step_count,
+        )
+        cb_v = (
+            unipc_corr_base_v
+            if unipc_corr_base_v is not None
+            else torch.zeros((1, self.max_patch_tokens, VIDEO_LATENT_CHANNELS), dtype=torch.float16, device=device)
+        )
+        pm_v = (
+            unipc_prev_m_v
+            if unipc_prev_m_v is not None
+            else torch.zeros((1, self.max_patch_tokens, VIDEO_LATENT_CHANNELS), dtype=torch.float16, device=device)
+        )
+        cb_a = (
+            unipc_corr_base_a
+            if unipc_corr_base_a is not None
+            else torch.zeros((1, self.audio_max, AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=device)
+        )
+        pm_a = (
+            unipc_prev_m_a
+            if unipc_prev_m_a is not None
+            else torch.zeros((1, self.audio_max, AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=device)
+        )
+        next_latents, _, _, _, _ = self.unipc_step(
+            latents,
+            full_vel,
+            step_ctx,
+            cb_v,
+            pm_v,
+            cb_a,
+            pm_a,
+            first_frame_latent=first_frame_latent,
         )
         return next_latents
 

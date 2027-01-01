@@ -117,7 +117,7 @@ def test_recipe_catalog_resolution_and_parameters():
     assert magi2.checkpoint.repository == "mesmertech/MAGI-2-NVFP4"
     assert magi2.recipe.tensor_parallel == (4,)
     assert isinstance(magi2.recipe.parameters, Magi2NVFP4Parameters)
-    assert magi2.recipe.parameters.steps == 16
+    assert magi2.recipe.parameters.steps == 8
     assert magi2.recipe.parameters.seconds == "5"
     assert magi2.recipe.parameters.parsed_seconds() == (5,)
     assert Magi2NVFP4Parameters(seconds=ALL_MAGI2_SECONDS).parsed_seconds() == (3, 5, 10, 15)

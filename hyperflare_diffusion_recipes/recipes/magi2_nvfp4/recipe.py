@@ -35,7 +35,8 @@ ALL_MAGI2_SECONDS = "3,5,10,15"
 DEFAULT_FPS = "25"
 ALL_MAGI2_FPS = "12.5,25"
 SUPPORTED_MAGI2_FPS: tuple[float, ...] = (12.5, 25.0)
-DEFAULT_STEPS = 16
+DEFAULT_STEPS = 8
+MAX_UNIPC_STEPS = 32
 DEFAULT_MAX_TEXT_TOKENS = 16384
 MAX_TEXT_TOKENS = 16384
 # Compact Tier-0 per-bucket T2V/I2V denoise graphs accept up to 512 extracted prompt tokens
@@ -327,12 +328,12 @@ class Magi2NVFP4Parameters(RecipeParameters):
         metavar="N",
         value_type=int,
         min_value=1,
-        max_value=32,
+        max_value=MAX_UNIPC_STEPS,
         manifest_key="diffusion_steps",
         dict_key="diffusion_steps",
         scope=ParameterScope.COMBINE,
         repro_always=True,
-        help="default Euler denoising steps (default: 16)",
+        help="default UniPC-BH2 (order=2) denoising steps (default: 8, runtime 1..=32)",
         status_label=lambda v: f"steps {v}",
     )
     max_text_tokens: int = param(

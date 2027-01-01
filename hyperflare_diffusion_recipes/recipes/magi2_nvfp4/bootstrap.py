@@ -90,6 +90,7 @@ from .recipe import (
     MAX_INPUT_TEXT_TOKENS,
     MAX_REF_ITEMS,
     MAX_REF_LATENT_TOKENS,
+    MAX_UNIPC_STEPS,
     QWEN_IMAGE_TOKEN_ID,
     QWEN_VIDEO_TOKEN_ID,
     RECIPE,
@@ -691,9 +692,10 @@ class _Magi2DenoiseForward(nn.Module):
             del full_latents
 
         step_index = self.exec_buffers.diffusion_step_index[:1]
+        is_first = (step_index == 0).view(1, 1, 1)
         seed = self.exec_buffers.sampling_seed[:1]
         initial_noise = self.noise(seed)
-        current_latents = torch.where((step_index == 0).view(1, 1, 1), initial_noise, stored_latents)
+        current_latents = torch.where(is_first, initial_noise, stored_latents)
         del initial_noise, stored_latents
 
         extra_kwargs: dict[str, Any] = {}
@@ -704,7 +706,7 @@ class _Magi2DenoiseForward(nn.Module):
             if self.denoiser.max_text_tokens >= self.prompt_shape[0]
             else prompt_embeds[:, : self.denoiser.max_text_tokens].contiguous()
         )
-        next_latents = self.denoiser(
+        full_vel, step_ctx = self.denoiser.predict_velocity(
             current_latents,
             prompt_embeds_in,
             step_index,
@@ -725,7 +727,35 @@ class _Magi2DenoiseForward(nn.Module):
             step_count=self.exec_buffers.diffusion_step_count[:1],
             **extra_kwargs,
         )
-        del current_latents, prompt_embeds, prompt_embeds_in, ref_latents, ref_items, ff_latent
+        # Release DiT prompt/reference inputs BEFORE gathering UniPC-BH2 history so peak graph_pool stays unchanged.
+        del prompt_embeds, prompt_embeds_in, ref_latents, ref_items
+
+        cb_v_full = torch.empty((1, self.max_patch_tokens, VIDEO_LATENT_CHANNELS), dtype=torch.float16, device=device)
+        pm_v_full = torch.empty((1, self.max_patch_tokens, VIDEO_LATENT_CHANNELS), dtype=torch.float16, device=device)
+        cb_a = torch.empty((1, UNIVERSAL_AUDIO_MAX, AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=device)
+        pm_a = torch.empty((1, UNIVERSAL_AUDIO_MAX, AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=device)
+        self.exec_buffers.arena.gather_region("unipc_corr_base_v", safe_state_rows, cb_v_full)
+        self.exec_buffers.arena.gather_region("unipc_prev_m_v", safe_state_rows, pm_v_full)
+        self.exec_buffers.arena.gather_region("unipc_corr_base_a", safe_state_rows, cb_a)
+        self.exec_buffers.arena.gather_region("unipc_prev_m_a", safe_state_rows, pm_a)
+
+        cb_v_in = torch.where(is_first, torch.zeros_like(cb_v_full), cb_v_full)
+        pm_v_in = torch.where(is_first, torch.zeros_like(pm_v_full), pm_v_full)
+        cb_a_in = torch.where(is_first, torch.zeros_like(cb_a), cb_a)
+        pm_a_in = torch.where(is_first, torch.zeros_like(pm_a), pm_a)
+        del cb_v_full, pm_v_full, cb_a, pm_a
+
+        next_latents, new_cb_v, new_pm_v, new_cb_a, new_pm_a = self.denoiser.unipc_step(
+            current_latents,
+            full_vel,
+            step_ctx,
+            cb_v_in if self.is_universal else cb_v_in[:, : self.denoiser.v_max],
+            pm_v_in if self.is_universal else pm_v_in[:, : self.denoiser.v_max],
+            cb_a_in,
+            pm_a_in,
+            first_frame_latent=ff_latent,
+        )
+        del current_latents, full_vel, ff_latent, cb_v_in, pm_v_in, cb_a_in, pm_a_in
 
         next_step = (step_index + 1).reshape(1, 1).to(torch.int32)
         if self.is_universal or self.patch_tokens == self.max_patch_tokens:
@@ -735,7 +765,23 @@ class _Magi2DenoiseForward(nn.Module):
                 (1, self.max_patch_tokens, AUDIO_LATENT_CHANNELS), dtype=torch.float32, device=device
             )
             scatter_latents[:, : self.patch_tokens].copy_(next_latents)
+        if self.is_universal or new_cb_v.shape[1] == self.max_patch_tokens:
+            scatter_cb_v = new_cb_v
+            scatter_pm_v = new_pm_v
+        else:
+            scatter_cb_v = torch.zeros(
+                (1, self.max_patch_tokens, VIDEO_LATENT_CHANNELS), dtype=torch.float16, device=device
+            )
+            scatter_pm_v = torch.zeros(
+                (1, self.max_patch_tokens, VIDEO_LATENT_CHANNELS), dtype=torch.float16, device=device
+            )
+            scatter_cb_v[:, : new_cb_v.shape[1]].copy_(new_cb_v)
+            scatter_pm_v[:, : new_pm_v.shape[1]].copy_(new_pm_v)
         self.exec_buffers.arena.scatter_region("latents", scatter_latents, state_rows, active_i32, allow_zero=False)
+        self.exec_buffers.arena.scatter_region("unipc_corr_base_v", scatter_cb_v, state_rows, active_i32, allow_zero=False)
+        self.exec_buffers.arena.scatter_region("unipc_prev_m_v", scatter_pm_v, state_rows, active_i32, allow_zero=False)
+        self.exec_buffers.arena.scatter_region("unipc_corr_base_a", new_cb_a, state_rows, active_i32, allow_zero=False)
+        self.exec_buffers.arena.scatter_region("unipc_prev_m_a", new_pm_a, state_rows, active_i32, allow_zero=False)
         self.exec_buffers.arena.scatter_region("step_index", next_step, state_rows, active_i32, allow_zero=False)
 
         progress_steps = next_step.reshape(1).to(torch.int64)
@@ -1088,6 +1134,10 @@ def prepare_rank(
             ("first_frame_latent", (MAX_FIRST_FRAME_TOKENS, VIDEO_LATENT_CHANNELS), config.dtype),
             ("first_frame_hw", (2,), torch.int32),
             ("has_first_frame", (1,), torch.int32),
+            ("unipc_corr_base_v", (max_patch_tokens, VIDEO_LATENT_CHANNELS), torch.float16),
+            ("unipc_prev_m_v", (max_patch_tokens, VIDEO_LATENT_CHANNELS), torch.float16),
+            ("unipc_corr_base_a", (UNIVERSAL_AUDIO_MAX, AUDIO_LATENT_CHANNELS), torch.float32),
+            ("unipc_prev_m_a", (UNIVERSAL_AUDIO_MAX, AUDIO_LATENT_CHANNELS), torch.float32),
         ),
     )
     buffers = _Magi2ExecutionBuffers.allocate(
@@ -1692,7 +1742,7 @@ def prepare_rank(
     iter_bounds = contract_lib.iteration_bounds(
         default_steps=params.steps,
         min_steps=1,
-        max_steps=params.steps,
+        max_steps=max(MAX_UNIPC_STEPS, params.steps),
     )
     model_contract = contract_lib.model_contract(
         vocabulary=0,
@@ -1715,7 +1765,7 @@ def prepare_rank(
         core_parameters=_MAGI2_CORE_PARAMETERS,
         iteration_bounds=iter_bounds,
     )
-    identity_payload = f"mesmertech/MAGI-2-NVFP4:ref-v5-roofline-nvfp4-t0p5-spark:{params.steps}:" + ",".join(
+    identity_payload = f"mesmertech/MAGI-2-NVFP4:ref-v6-roofline-unipc2-8step-spark:{params.steps}:" + ",".join(
         f"{v.label}:{v.patch_tokens}" for v in variants
     )
     resolved_identity = hashlib.sha256(identity_payload.encode("utf-8")).hexdigest()
